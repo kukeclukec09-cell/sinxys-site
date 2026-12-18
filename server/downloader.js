@@ -1,0 +1,1105 @@
+import './env.js';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { ZipArchive } from 'archiver';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const DOWNLOAD_ROOT = path.join(os.tmpdir(), 'sinxy-downloads');
+const PROBE_TIMEOUT_MS = 90_000;
+const DOWNLOAD_TIMEOUT_MS = Math.max(60_000, Number(process.env.DOWNLOAD_TIMEOUT_SECONDS || 900) * 1000);
+const JOB_TTL_MS = Math.max(60_000, Number(process.env.JOB_TTL_MINUTES || 30) * 60_000);
+const MAX_ACTIVE = Math.max(1, Number(process.env.MAX_ACTIVE_JOBS || 2));
+const MAX_WAITING = 30;
+const INFO_TTL_MS = 10 * 60_000;
+const PROGRESS_PREFIX = 'SINXY_PROGRESS ';
+const VALID_FORMAT_ID = /^[A-Za-z0-9_.-]+$/;
+const YT_HOSTS = new Set(['youtube.com', 'youtu.be', 'music.youtube.com', 'youtube-nocookie.com']);
+const TIKTOK_SHORT_HOSTS = new Set(['vm.tiktok.com', 'vt.tiktok.com']);
+
+function resolveBinary(envName, localName, fallback) {
+  const configured = process.env[envName];
+  if (configured) return configured;
+  const local = path.join(ROOT, '.tools', localName);
+  return fs.existsSync(local) ? local : fallback;
+}
+
+const YTDLP = resolveBinary('YTDLP_PATH', 'yt-dlp', 'yt-dlp');
+const FFMPEG = resolveBinary('FFMPEG_PATH', 'ffmpeg', 'ffmpeg');
+const FFMPEG_LOCATION = FFMPEG.includes(path.sep) ? FFMPEG : null;
+
+const COOKIES = process.env.YTDLP_COOKIES ? path.resolve(ROOT, process.env.YTDLP_COOKIES) : null;
+const PROXY = process.env.YTDLP_PROXY || null;
+const HAS_COOKIES = Boolean(COOKIES && fs.existsSync(COOKIES));
+if (COOKIES && !HAS_COOKIES) {
+  console.warn(`[sinxy] YTDLP_COOKIES points to a missing file: ${COOKIES}`);
+}
+
+export class UserError extends Error {
+  constructor(message, detail = null, status = 400, code = null) {
+    super(message);
+    this.name = 'UserError';
+    this.detail = detail;
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function toPublicError(error) {
+  if (error instanceof UserError) {
+    return { message: error.message, detail: error.detail || null, code: error.code || null };
+  }
+  console.error('[sinxy] Unexpected error:', error);
+  return {
+    message: 'Something went wrong on our side.',
+    detail: 'Try again in a moment.',
+    code: 'internal',
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Link parsing                                                        */
+/* ------------------------------------------------------------------ */
+
+export function normalizeUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new UserError('Paste a link first.', 'Copy a YouTube or TikTok video link and drop it in the box.', 400, 'empty');
+  }
+
+  const match = raw.trim().match(/https?:\/\/[^\s<>"'`]+/i);
+  if (!match) {
+    throw new UserError('That does not look like a link.', 'Paste the full YouTube or TikTok URL, starting with https://.', 400, 'bad_url');
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(match[0]);
+  } catch {
+    throw new UserError('That link is not valid.', 'Check for missing characters and try again.', 400, 'bad_url');
+  }
+
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+    throw new UserError('That link is not supported.', 'Paste a normal YouTube or TikTok video link.', 400, 'bad_url');
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname;
+
+  const ytHost = host.replace(/^www\./, '');
+  if (YT_HOSTS.has(ytHost)) {
+    if (ytHost === 'youtu.be') {
+      const id = pathname.split('/').filter(Boolean)[0] || '';
+      return youtubeTarget(id);
+    }
+    if (ytHost === 'youtube.com' || ytHost === 'youtube-nocookie.com') {
+      if (pathname === '/watch') return youtubeTarget(parsed.searchParams.get('v') || '');
+      const parts = pathname.split('/').filter(Boolean);
+      if (['shorts', 'embed', 'live', 'v'].includes(parts[0])) return youtubeTarget(parts[1] || '');
+    }
+    if (ytHost === 'music.youtube.com' && pathname === '/watch') {
+      return youtubeTarget(parsed.searchParams.get('v') || '');
+    }
+    throw new UserError('Paste a single YouTube video link.', 'Channel, playlist, and search links do not point to one video.', 400, 'not_single');
+  }
+
+  if (TIKTOK_SHORT_HOSTS.has(host)) {
+    const code = pathname.replace(/^\/+|\/+$/g, '');
+    if (!/^[A-Za-z0-9]+$/.test(code)) {
+      throw new UserError('That TikTok link is incomplete.', 'Copy it again with TikTok\'s Share button.', 400, 'bad_url');
+    }
+    return { platform: 'tiktok', url: `https://${host}/${code}/`, id: code };
+  }
+
+  const bareHost = host.replace(/^(www\.|m\.)/, '');
+  if (bareHost === 'tiktok.com') {
+    const video = pathname.match(/^\/@([^/]+)\/video\/(\d{8,25})\/?$/);
+    if (video) {
+      return {
+        platform: 'tiktok',
+        url: `https://www.tiktok.com/@${video[1]}/video/${video[2]}`,
+        id: video[2],
+      };
+    }
+
+    const short = pathname.match(/^\/t\/([A-Za-z0-9]+)\/?$/);
+    if (short) {
+      return { platform: 'tiktok', url: `https://www.tiktok.com/t/${short[1]}/`, id: short[1] };
+    }
+
+    throw new UserError('Paste a single TikTok video link.', 'Profile, hashtag, and search links do not point to one video. Use Share → Copy link on the video.', 400, 'not_single');
+  }
+
+  throw new UserError('That link is not from YouTube or TikTok.', 'Paste a youtube.com, youtu.be, or tiktok.com video link.', 400, 'unsupported');
+}
+
+function youtubeTarget(id) {
+  if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) {
+    throw new UserError('Paste a single YouTube video link.', 'Playlist, channel, and search links do not point to one video.', 400, 'not_single');
+  }
+  return { platform: 'youtube', url: `https://www.youtube.com/watch?v=${id}`, id };
+}
+
+/* ------------------------------------------------------------------ */
+/* Process helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+function lineReader(callback) {
+  let buffer = '';
+  return {
+    push(chunk) {
+      buffer += chunk;
+      let index;
+      while ((index = buffer.indexOf('\n')) !== -1) {
+        let line = buffer.slice(0, index);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        buffer = buffer.slice(index + 1);
+        callback(line);
+      }
+    },
+    flush() {
+      if (!buffer.length) return;
+      const line = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+      buffer = '';
+      callback(line);
+    },
+  };
+}
+
+function toolError(error) {
+  if (error && error.code === 'ENOENT') {
+    return new UserError(
+      'The media tools are not installed.',
+      'Run "npm run setup" in the project folder, then restart the server.',
+      503,
+      'tools_missing',
+    );
+  }
+  return error;
+}
+
+function runTool(command, args, { timeoutMs, onLine } = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (error) {
+      reject(toolError(error));
+      return;
+    }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+
+    const out = lineReader((line) => {
+      stdout += `${line}\n`;
+      if (onLine) onLine(line);
+    });
+    const err = lineReader((line) => {
+      stderr += `${line}\n`;
+    });
+
+    child.stdout.on('data', (chunk) => out.push(chunk));
+    child.stderr.on('data', (chunk) => err.push(chunk));
+    child.on('error', (error) => finish(reject, toolError(error)));
+    child.on('close', (code, signal) => {
+      out.flush();
+      err.flush();
+      finish(resolve, { code, signal, timedOut, stdout, stderr });
+    });
+  });
+}
+
+function baseArgs(platform) {
+  const args = ['--no-playlist', '--no-warnings', '--color', 'no_color'];
+  if (platform === 'youtube') args.push('--js-runtimes', `node:${process.execPath}`);
+  if (HAS_COOKIES) args.push('--cookies', COOKIES);
+  if (PROXY) args.push('--proxy', PROXY);
+  return args;
+}
+
+/* ------------------------------------------------------------------ */
+/* Errors from yt-dlp                                                  */
+/* ------------------------------------------------------------------ */
+
+function parseYtDlpError(raw, platform = null) {
+  const text = String(raw || '');
+  const lower = text.toLowerCase();
+  const firstLine =
+    text
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => /^error:/i.test(line)) || text.trim().split('\n').pop() || '';
+  const detail = firstLine.replace(/^error:\s*/i, '').replace(/\s+/g, ' ').slice(0, 240) || null;
+
+  if (/sign in to confirm|not a bot|cookies|bot check|login required|please sign in|registered users/.test(lower)) {
+    return new UserError(
+      'YouTube is blocking this server right now.',
+      'Try again in a few minutes. If you run this site yourself, add a YouTube cookies file (YTDLP_COOKIES in .env, see .env.example).',
+      502,
+      'bot_check',
+    );
+  }
+  if (/ip address is blocked|blocked from accessing/.test(lower)) {
+    return new UserError(
+      platform === 'tiktok' ? 'TikTok blocked this download from the server.' : 'This site blocked the download from the server.',
+      'Try again later or use a different link.',
+      502,
+      'ip_blocked',
+    );
+  }
+  if (/private video|video unavailable|this video is unavailable|has been removed|does not exist|not found|404|no longer available/.test(lower)) {
+    return new UserError(
+      'That video is not available.',
+      'It may be private, deleted, or region-locked. Check the link and try again.',
+      422,
+      'unavailable',
+    );
+  }
+  if (/age.restrict|confirm your age|inappropriate for some users|age-gated/.test(lower)) {
+    return new UserError(
+      'That video is age-restricted.',
+      'This downloader only works with public videos that do not need a sign-in.',
+      422,
+      'age_restricted',
+    );
+  }
+  if (/members.only|join this channel|paid|purchase|rental/.test(lower)) {
+    return new UserError(
+      'That video is behind a membership or paywall.',
+      'Only free, public videos can be saved.',
+      422,
+      'paid',
+    );
+  }
+  if (/geo.restrict|not available in your (country|region)|blocked it in your country/.test(lower)) {
+    return new UserError(
+      'That video is not available from this server.',
+      'It may be region-locked. Try another link.',
+      422,
+      'region_locked',
+    );
+  }
+  if (/live event will begin|premieres in|upcoming|live stream/.test(lower)) {
+    return new UserError(
+      'That stream has not started yet.',
+      'Come back after it has ended and try again.',
+      422,
+      'upcoming',
+    );
+  }
+  if (/unsupported url|is not a valid url/.test(lower)) {
+    return new UserError(
+      'That link is not supported.',
+      'Paste a single YouTube video or TikTok video link.',
+      400,
+      'unsupported',
+    );
+  }
+  if (/requested format is not available|no video formats found|no audio formats found/.test(lower)) {
+    return new UserError(
+      'This clip has no downloadable track for that choice.',
+      platform === 'tiktok' ? 'TikTok did not offer a clean file for this post. Try another link.' : 'Try another link or a different format.',
+      422,
+      'no_formats',
+    );
+  }
+  return new UserError(
+    'We could not pull anything from that link.',
+    detail || 'Check that the link is public and try again.',
+    502,
+    'extract_failed',
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Media info                                                          */
+/* ------------------------------------------------------------------ */
+
+async function fetchInfo(target) {
+  let result;
+  try {
+    result = await runTool(YTDLP, [...baseArgs(target.platform), '--dump-single-json', '--skip-download', target.url], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
+  } catch (error) {
+    throw toolError(error);
+  }
+
+  if (result.timedOut) {
+    throw new UserError('That link took too long to answer.', 'Try again in a moment.', 504, 'timeout');
+  }
+  if (result.code !== 0) throw parseYtDlpError(result.stderr || result.stdout, target.platform);
+
+  let info;
+  try {
+    info = JSON.parse(result.stdout.trim());
+  } catch {
+    throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
+  }
+
+  if (!info || typeof info !== 'object') {
+    throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
+  }
+  if (info._type === 'playlist' || Array.isArray(info.entries)) {
+    if (target.platform === 'tiktok') {
+      throw new UserError(
+        'That TikTok post does not hold a single video.',
+        'Photo slideshows and profiles are not supported. Paste a video post link.',
+        400,
+        'not_single',
+      );
+    }
+    throw new UserError(
+      'That link points to a playlist, not one video.',
+      'Paste the link of a single YouTube video.',
+      400,
+      'not_single',
+    );
+  }
+  if (info.is_live) {
+    throw new UserError('Live streams cannot be saved.', 'Try again once the stream has ended.', 422, 'live');
+  }
+
+  return info;
+}
+
+function getDims(format) {
+  let width = Number(format.width) || 0;
+  let height = Number(format.height) || 0;
+  if ((!width || !height) && typeof format.resolution === 'string') {
+    const match = format.resolution.match(/^(\d+)x(\d+)$/);
+    if (match) {
+      width = width || Number(match[1]);
+      height = height || Number(match[2]);
+    }
+  }
+  return { width: width || null, height: height || null };
+}
+
+function getShortSide(format) {
+  const { width, height } = getDims(format);
+  if (width && height) return Math.min(width, height);
+  return height || width || 0;
+}
+
+function qualityLabel(side) {
+  if (!side) return null;
+  if (side >= 2100) return '4K';
+  if (side >= 1400) return '1440p';
+  if (side >= 1000) return '1080p';
+  if (side >= 680) return '720p';
+  return `${Math.round(side)}p`;
+}
+
+function isWatermarked(format) {
+  const id = String(format.format_id || '');
+  const haystack = `${id} ${format.format_note || ''} ${format.format || ''}`;
+  return id === 'download' || /watermark|download_addr/i.test(haystack);
+}
+
+function cleanVideoFormats(info, platform) {
+  const formats = Array.isArray(info.formats) ? info.formats : [];
+  return formats.filter((format) => {
+    if (!format || typeof format.format_id !== 'string' || !VALID_FORMAT_ID.test(format.format_id)) return false;
+    if (!format.vcodec || format.vcodec === 'none') return false;
+    if (getShortSide(format) <= 0) return false;
+    if (platform === 'tiktok' && isWatermarked(format)) return false;
+    return true;
+  });
+}
+
+export function sanitizeInfo(info, target) {
+  let thumbnail = null;
+  if (typeof info.thumbnail === 'string' && /^https?:\/\//i.test(info.thumbnail)) {
+    thumbnail = info.thumbnail;
+  } else if (Array.isArray(info.thumbnails)) {
+    const found = [...info.thumbnails].reverse().find((item) => typeof item.url === 'string' && /^https?:\/\//i.test(item.url));
+    if (found) thumbnail = found.url;
+  }
+
+  const rawTitle = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled clip';
+  const rawUploader = [info.uploader, info.channel, info.creator, info.uploader_id].find((value) => typeof value === 'string' && value.trim());
+  const durationValue = Number(info.duration);
+  const clean = cleanVideoFormats(info, target.platform);
+  const bestSide = Math.max(0, ...clean.map(getShortSide));
+
+  return {
+    platform: target.platform,
+    url: target.url,
+    title: rawTitle.slice(0, 300),
+    uploader: (rawUploader || 'Unknown creator').trim().slice(0, 120),
+    duration: Number.isFinite(durationValue) && durationValue > 0 ? durationValue : null,
+    thumbnail,
+    bestQuality: bestSide ? qualityLabel(bestSide) : null,
+  };
+}
+
+const infoCache = new Map();
+
+async function infoFor(target) {
+  const cached = infoCache.get(target.url);
+  if (cached && cached.expires > Date.now()) return cached.info;
+
+  const info = await fetchInfo(target);
+  infoCache.set(target.url, { expires: Date.now() + INFO_TTL_MS, info });
+
+  if (infoCache.size > 80) {
+    for (const [key, value] of infoCache) {
+      if (value.expires <= Date.now()) infoCache.delete(key);
+    }
+  }
+  return info;
+}
+
+export async function inspectLink(rawUrl) {
+  const target = normalizeUrl(rawUrl);
+  const info = await infoFor(target);
+  return sanitizeInfo(info, target);
+}
+
+/* ------------------------------------------------------------------ */
+/* Format selection                                                    */
+/* ------------------------------------------------------------------ */
+
+function codecRank(format) {
+  const codec = String(format.vcodec || '').toLowerCase();
+  if (/^(avc|h264)/.test(codec)) return 3;
+  if (/^(vp9|vp09|av01)/.test(codec)) return 2;
+  if (/^(hev|h265|hvc)/.test(codec)) return 1;
+  return 0;
+}
+
+function fpsOf(format) {
+  return Number(format.fps) || 0;
+}
+
+function bitrateOf(format) {
+  return Number(format.tbr) || Number(format.vbr) || Number(format.abr) || 0;
+}
+
+function extRank(format, preferred) {
+  return format.ext === preferred ? 1 : 0;
+}
+
+function compareProgressive(a, b) {
+  return (
+    getShortSide(b) - getShortSide(a) ||
+    fpsOf(b) - fpsOf(a) ||
+    extRank(b, 'mp4') - extRank(a, 'mp4') ||
+    codecRank(b) - codecRank(a) ||
+    bitrateOf(b) - bitrateOf(a)
+  );
+}
+
+function compareVideo(a, b) {
+  return (
+    getShortSide(b) - getShortSide(a) ||
+    fpsOf(b) - fpsOf(a) ||
+    codecRank(b) - codecRank(a) ||
+    bitrateOf(b) - bitrateOf(a)
+  );
+}
+
+function audioRank(format) {
+  let score = extRank(format, 'm4a') * 3;
+  if (/^mp4a/i.test(String(format.acodec || ''))) score += 2;
+  return score;
+}
+
+function pickAudio(formats) {
+  return (
+    [...formats].sort(
+      (a, b) =>
+        audioRank(b) - audioRank(a) ||
+        (Number(b.abr) || Number(b.tbr) || 0) - (Number(a.abr) || Number(a.tbr) || 0) ||
+        (Number(b.filesize) || 0) - (Number(a.filesize) || 0),
+    )[0] || null
+  );
+}
+
+function bestOf(formats, target, compare) {
+  if (!formats.length) return null;
+  const under = formats.filter((format) => getShortSide(format) <= target);
+  if (under.length) return [...under].sort(compare)[0] || null;
+  const lowest = Math.min(...formats.map(getShortSide).filter(Boolean));
+  return [...formats.filter((format) => getShortSide(format) === lowest)].sort(compare)[0] || null;
+}
+
+export function selectVideoFormat(info, platform, quality) {
+  const target = quality === '1440' ? 1440 : 1080;
+  const formats = (Array.isArray(info.formats) ? info.formats : []).filter(
+    (format) => format && typeof format.format_id === 'string' && VALID_FORMAT_ID.test(format.format_id),
+  );
+
+  const video = formats.filter(
+    (format) =>
+      format.vcodec &&
+      format.vcodec !== 'none' &&
+      getShortSide(format) > 0 &&
+      (platform !== 'tiktok' || !isWatermarked(format)),
+  );
+
+  if (!video.length) {
+    if (platform === 'tiktok') {
+      throw new UserError(
+        'This TikTok post has no clean video.',
+        'TikTok only offered a watermarked file or a photo slideshow here. Try another video link.',
+        422,
+        'no_clean_video',
+      );
+    }
+    throw new UserError('No downloadable video was found at this link.', 'Try another link.', 422, 'no_formats');
+  }
+
+  const progressive = video.filter((format) => format.acodec && format.acodec !== 'none');
+  const videoOnly = video.filter((format) => !format.acodec || format.acodec === 'none');
+  const audioOnly = formats.filter(
+    (format) =>
+      format.acodec &&
+      format.acodec !== 'none' &&
+      (!format.vcodec || format.vcodec === 'none') &&
+      (platform !== 'tiktok' || !isWatermarked(format)),
+  );
+
+  const make = (format, kind, selector, expectedFiles) => {
+    const dims = getDims(format);
+    const side = getShortSide(format);
+    return {
+      kind,
+      selector,
+      expectedFiles,
+      width: dims.width,
+      height: dims.height,
+      shortSide: side,
+      label: qualityLabel(side),
+      fps: fpsOf(format) || null,
+      formatId: format.format_id,
+    };
+  };
+
+  const mergeWith = (format, audio) =>
+    make(
+      format,
+      'merge',
+      audio ? `${format.format_id}+${audio.format_id}` : `${format.format_id}+bestaudio/${format.format_id}`,
+      audio ? 2 : 1,
+    );
+
+  if (platform === 'tiktok') {
+    const progressivePick = bestOf(progressive, target, compareProgressive);
+    if (progressivePick) return make(progressivePick, 'progressive', progressivePick.format_id, 1);
+    const videoPick = bestOf(videoOnly, target, compareVideo);
+    if (videoPick) return mergeWith(videoPick, pickAudio(audioOnly));
+    throw new UserError('No downloadable video was found at this link.', 'Try another link.', 422, 'no_formats');
+  }
+
+  const progressivePick = bestOf(progressive, target, compareProgressive);
+  const videoPick = bestOf(videoOnly, target, compareVideo);
+  const audioPick = pickAudio(audioOnly);
+
+  const videoUnder = Boolean(videoPick && getShortSide(videoPick) <= target);
+  const progressiveUnder = Boolean(progressivePick && getShortSide(progressivePick) <= target);
+
+  if (videoPick && videoUnder && (!progressiveUnder || getShortSide(videoPick) >= getShortSide(progressivePick))) {
+    return mergeWith(videoPick, audioPick);
+  }
+  if (progressivePick && progressiveUnder) return make(progressivePick, 'progressive', progressivePick.format_id, 1);
+  if (videoPick) return mergeWith(videoPick, audioPick);
+  if (progressivePick) return make(progressivePick, 'progressive', progressivePick.format_id, 1);
+
+  throw new UserError('No downloadable video was found at this link.', 'Try another link.', 422, 'no_formats');
+}
+
+/* ------------------------------------------------------------------ */
+/* Jobs                                                               */
+/* ------------------------------------------------------------------ */
+
+const jobs = new Map();
+const queue = [];
+let activeJobs = 0;
+
+export function createJob({ url, mode, quality }) {
+  const target = normalizeUrl(url);
+  if (!['mp3', 'mp4', 'both'].includes(mode)) {
+    throw new UserError('Pick MP3, MP4, or both.', null, 400, 'bad_mode');
+  }
+  const wantedQuality = quality === '1440' ? '1440' : '1080';
+  const openJobs = [...jobs.values()].filter((job) => !['done', 'error'].includes(job.status)).length;
+  if (openJobs >= MAX_WAITING) {
+    throw new UserError('The download line is full right now.', 'Wait a minute for a few files to finish, then try again.', 429, 'busy');
+  }
+
+  const job = {
+    id: crypto.randomUUID(),
+    url: target.url,
+    platform: target.platform,
+    mode,
+    quality: wantedQuality,
+    status: 'queued',
+    progress: 0,
+    stage: 'In line',
+    createdAt: Date.now(),
+    finishedAt: null,
+    title: null,
+    uploader: null,
+    files: [],
+    error: null,
+    actualQuality: null,
+    qualityNote: null,
+    zipName: null,
+    plan: null,
+    _dir: null,
+  };
+
+  jobs.set(job.id, job);
+  queue.push(job);
+  pump();
+  return publicJob(job);
+}
+
+export function publicJob(job) {
+  if (!job) return null;
+  const files = job.files.map((file) => ({
+    kind: file.kind,
+    label: file.label,
+    filename: file.filename,
+    size: file.size,
+  }));
+
+  if (job.status === 'done' && job.mode === 'both' && job.files.length === 2) {
+    files.unshift({
+      kind: 'zip',
+      label: 'ZIP',
+      filename: job.zipName,
+      size: job.files.reduce((sum, file) => sum + file.size, 0),
+    });
+  }
+
+  return {
+    id: job.id,
+    status: job.status,
+    progress: Math.round(Math.max(0, Math.min(100, job.progress || 0))),
+    stage: job.stage,
+    platform: job.platform,
+    mode: job.mode,
+    quality: job.quality,
+    actualQuality: job.actualQuality,
+    qualityNote: job.qualityNote,
+    title: job.title,
+    uploader: job.uploader,
+    files,
+    error: job.error,
+    createdAt: job.createdAt,
+  };
+}
+
+export function getJob(id) {
+  const job = jobs.get(String(id));
+  if (!job) {
+    throw new UserError('That download is no longer here.', 'Files leave the server after 30 minutes. Start a new download.', 404, 'job_gone');
+  }
+  return publicJob(job);
+}
+
+export function getDownload(id, kind) {
+  const job = jobs.get(String(id));
+  if (!job) {
+    throw new UserError('That download is no longer here.', 'Files leave the server after 30 minutes. Start a new download.', 404, 'job_gone');
+  }
+  if (job.status === 'error') {
+    throw new UserError(job.error?.message || 'That download did not finish.', job.error?.detail || null, 409, 'job_failed');
+  }
+  if (job.status !== 'done') {
+    throw new UserError('That file is still being made.', 'Wait for the progress bar to finish, then try again.', 409, 'not_ready');
+  }
+
+  if (kind === 'zip') {
+    if (job.mode !== 'both' || job.files.length !== 2) {
+      throw new UserError('There is no ZIP for this download.', null, 404, 'no_zip');
+    }
+    return {
+      type: 'zip',
+      filename: job.zipName,
+      files: job.files.map((file) => ({ path: file.path, name: file.filename })),
+    };
+  }
+
+  const file = job.files.find((item) => item.kind === kind);
+  if (!file) {
+    throw new UserError('That file is not part of this download.', null, 404, 'no_file');
+  }
+  return { type: 'file', filename: file.filename, path: file.path };
+}
+
+export function createZip(download) {
+  const archive = new ZipArchive({ zlib: { level: 6 } });
+  for (const file of download.files) {
+    archive.file(file.path, { name: file.name });
+  }
+  return archive;
+}
+
+function pump() {
+  while (activeJobs < MAX_ACTIVE && queue.length) {
+    const job = queue.shift();
+    activeJobs += 1;
+    runJob(job)
+      .catch((error) => {
+        job.status = 'error';
+        job.stage = 'Stopped';
+        job.error = toPublicError(error);
+        job.finishedAt = Date.now();
+      })
+      .finally(() => {
+        activeJobs -= 1;
+        armCleanup(job);
+        pump();
+      });
+  }
+}
+
+function armCleanup(job) {
+  const delay = Math.max(10_000, JOB_TTL_MS - (Date.now() - (job.finishedAt || job.createdAt)));
+  const timer = setTimeout(async () => {
+    const current = jobs.get(job.id);
+    if (!current || !['done', 'error'].includes(current.status)) return;
+    jobs.delete(job.id);
+    if (current._dir) {
+      await fsp.rm(current._dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, delay);
+  timer.unref?.();
+}
+
+async function runJob(job) {
+  try {
+    await executeJob(job);
+    job.status = 'done';
+    job.stage = 'Ready to save';
+    job.progress = 100;
+    job.finishedAt = Date.now();
+  } catch (error) {
+    job.status = 'error';
+    job.stage = 'Stopped';
+    job.error = toPublicError(error);
+    job.files = [];
+    job.finishedAt = Date.now();
+    if (job._dir) {
+      await fsp.rm(job._dir, { recursive: true, force: true }).catch(() => {});
+      job._dir = null;
+    }
+  }
+}
+
+function cleanFileBase(value) {
+  const cleaned = String(value || 'sinxy-clip')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/[\\/:*?"<>|]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 80)
+    .trim();
+  return cleaned || 'sinxy-clip';
+}
+
+function cleanMeta(value) {
+  return String(value || '').replace(/[\r\n\0]/g, ' ').slice(0, 200);
+}
+
+async function addFile(job, kind, filePath, filename) {
+  const stat = await fsp.stat(filePath);
+  if (!stat.size) {
+    throw new UserError('The file came out empty.', 'Try again or choose another format.', 502, 'empty_output');
+  }
+  job.files.push({
+    kind,
+    label: kind === 'video' ? 'MP4' : 'MP3',
+    path: filePath,
+    filename,
+    size: stat.size,
+  });
+}
+
+async function executeJob(job) {
+  job.status = 'reading';
+  job.stage = 'Reading the link';
+  job.progress = 2;
+
+  const target = normalizeUrl(job.url);
+  const info = await infoFor(target);
+  job.title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled clip';
+  const uploader = [info.uploader, info.channel, info.creator].find((value) => typeof value === 'string' && value.trim());
+  job.uploader = uploader ? uploader.trim() : null;
+
+  const dir = path.join(DOWNLOAD_ROOT, job.id);
+  await fsp.mkdir(dir, { recursive: true });
+  job._dir = dir;
+  const base = cleanFileBase(job.title);
+
+  if (job.mode === 'mp3') {
+    job.status = 'downloading';
+    job.stage = 'Pulling the audio';
+    job.progress = 4;
+
+    await downloadAudioOnly(job, target, dir);
+    const found = await resolveOutput(dir, 'mp3');
+    const mp3Path = path.join(dir, 'audio.mp3');
+    if (found !== mp3Path) {
+      if (path.extname(found).toLowerCase() === '.mp3') await fsp.rename(found, mp3Path);
+      else await convertToMp3(found, mp3Path, job.title, job.uploader || '', job);
+    }
+    await addFile(job, 'audio', mp3Path, `${base}.mp3`);
+    job.actualQuality = 'MP3 · 320 kbps';
+    job.qualityNote = null;
+    return;
+  }
+
+  const plan = selectVideoFormat(info, target.platform, job.quality);
+  job.plan = plan;
+  job.actualQuality = plan.label;
+
+  const requestedLabel = `${job.quality}p`;
+  if (plan.label !== requestedLabel) {
+    job.qualityNote =
+      plan.shortSide < Number(job.quality)
+        ? `${requestedLabel} was not offered for this link. You got the best it had: ${plan.label}.`
+        : `${requestedLabel} was not offered for this link. This file came at ${plan.label}.`;
+  }
+
+  job.status = 'downloading';
+  job.stage = 'Pulling the video';
+  job.progress = 4;
+
+  await downloadVideo(job, target, dir, plan);
+  const found = await resolveOutput(dir, 'mp4');
+  const mp4Path = path.join(dir, 'video.mp4');
+  if (found !== mp4Path) {
+    if (path.extname(found).toLowerCase() === '.mp4') await fsp.rename(found, mp4Path);
+    else await remuxToMp4(found, mp4Path, job);
+  }
+
+  await addFile(job, 'video', mp4Path, `${base} (${plan.label}).mp4`);
+
+  if (job.mode === 'both') {
+    const mp3Path = path.join(dir, 'audio.mp3');
+    job.status = 'processing';
+    job.stage = 'Lifting the MP3';
+    job.progress = Math.max(job.progress, 92);
+    await convertToMp3(mp4Path, mp3Path, job.title, job.uploader || '', job);
+    await addFile(job, 'audio', mp3Path, `${base}.mp3`);
+    job.zipName = `${base} (${plan.label}) - MP3 + MP4.zip`;
+  }
+}
+
+async function downloadAudioOnly(job, target, dir) {
+  const args = [
+    ...baseArgs(target.platform),
+    '--newline',
+    '--progress',
+    '--progress-template',
+    `download:${PROGRESS_PREFIX}%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s`,
+    ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
+    '-f',
+    'bestaudio/best',
+    '-x',
+    '--audio-format',
+    'mp3',
+    '--audio-quality',
+    '320K',
+    '--add-metadata',
+    '-o',
+    path.join(dir, 'source.%(ext)s'),
+    target.url,
+  ];
+  await runDownload(job, args, 1);
+}
+
+async function downloadVideo(job, target, dir, plan) {
+  const args = [
+    ...baseArgs(target.platform),
+    '--newline',
+    '--progress',
+    '--progress-template',
+    `download:${PROGRESS_PREFIX}%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s`,
+    ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
+    '--merge-output-format',
+    'mp4',
+    '-f',
+    plan.selector,
+    '-o',
+    path.join(dir, 'source.%(ext)s'),
+    target.url,
+  ];
+  await runDownload(job, args, plan.expectedFiles);
+}
+
+function numOrNull(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function trackProgress(job, line, state, expectedFiles) {
+  const parts = line.slice(PROGRESS_PREFIX.length).split('|');
+  const id = parts[0] && parts[0] !== 'NA' ? parts[0] : 'current';
+  const downloaded = numOrNull(parts[1]) ?? 0;
+  const totalBytes = numOrNull(parts[2]);
+  const totalEstimate = numOrNull(parts[3]);
+  const total = totalBytes || totalEstimate || null;
+  const fragmentIndex = numOrNull(parts[4]);
+  const fragmentCount = numOrNull(parts[5]);
+
+  let fraction = null;
+  if (total && total > 0) fraction = Math.min(1, Math.max(0, downloaded / total));
+  else if (fragmentIndex !== null && fragmentCount) fraction = Math.min(1, Math.max(0, fragmentIndex / fragmentCount));
+
+  const previous = state.get(id);
+  const nextFraction = fraction === null ? previous?.fraction ?? null : fraction;
+  state.set(id, { fraction: nextFraction });
+
+  const values = [...state.values()];
+  const done = values.filter((item) => item.fraction !== null && item.fraction >= 0.999).length;
+  const active = values.filter((item) => item.fraction === null || item.fraction < 0.999).map((item) => item.fraction ?? 0);
+  const activeFraction = active.length ? Math.max(...active) : 0;
+  const expected = Math.max(1, expectedFiles || 1);
+  const overall = Math.min(1, (done + activeFraction) / expected);
+
+  job.progress = Math.min(90, Math.max(job.progress, Math.round(overall * 90)));
+
+  if (overall >= 0.999) {
+    job.status = 'processing';
+    job.progress = Math.max(job.progress, 90);
+    if (job.mode === 'mp3') job.stage = 'Packing the MP3';
+    else if (job.plan?.kind === 'merge') job.stage = 'Joining video and sound';
+    else job.stage = 'Finishing the file';
+  }
+}
+
+async function runDownload(job, args, expectedFiles) {
+  const state = new Map();
+  const result = await runTool(YTDLP, args, {
+    timeoutMs: DOWNLOAD_TIMEOUT_MS,
+    onLine: (line) => {
+      if (line.startsWith(PROGRESS_PREFIX)) {
+        trackProgress(job, line, state, expectedFiles);
+      } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
+        job.status = 'processing';
+        job.progress = Math.max(job.progress, 90);
+        job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
+      }
+    },
+  });
+
+  if (result.timedOut) {
+    throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
+  }
+  if (result.code !== 0) throw parseYtDlpError(result.stderr || result.stdout, job.platform);
+}
+
+async function resolveOutput(dir, preferredExt) {
+  const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  const names = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => entry.name)
+    .filter((name) => name.startsWith('source.') && !/\.(part|ytdl|temp|json)$/i.test(name) && !/\.temp\./i.test(name));
+
+  const exact = `source.${preferredExt}`;
+  if (names.includes(exact)) return path.join(dir, exact);
+
+  const sameExt = names.find((name) => name.toLowerCase().endsWith(`.${preferredExt}`));
+  if (sameExt) return path.join(dir, sameExt);
+
+  const sized = await Promise.all(
+    names.map(async (name) => ({ name, size: (await fsp.stat(path.join(dir, name))).size })),
+  );
+  sized.sort((a, b) => b.size - a.size);
+  if (!sized.length) {
+    throw new UserError('The download finished, but no media file came out.', 'Try again, or pick a different format.', 502, 'no_output');
+  }
+  return path.join(dir, sized[0].name);
+}
+
+/* ------------------------------------------------------------------ */
+/* ffmpeg                                                              */
+/* ------------------------------------------------------------------ */
+
+async function runFfmpeg(args, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
+  let result;
+  try {
+    result = await runTool(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...args], { timeoutMs });
+  } catch (error) {
+    throw toolError(error);
+  }
+  if (result.timedOut) {
+    throw new UserError('Converting the file took too long.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
+  }
+  if (result.code !== 0) {
+    const raw = (result.stderr || result.stdout || '').trim();
+    if (/does not contain any stream|matches no streams|stream map .* matches no streams|no audio/i.test(raw)) {
+      throw new UserError('This clip has no audio track to lift.', 'Pick MP4 only for this link, or choose another clip.', 422, 'no_audio');
+    }
+    console.error('[sinxy] ffmpeg failed:', raw.slice(0, 800));
+    throw new UserError('We could not finish that file.', 'The clip may use a format we cannot convert. Try MP4 only or another link.', 502, 'ffmpeg_failed');
+  }
+  return result;
+}
+
+async function convertToMp3(input, output, title, artist, job) {
+  if (job) {
+    job.status = 'processing';
+    job.stage = 'Lifting the MP3';
+    job.progress = Math.max(job.progress, 93);
+  }
+  await runFfmpeg([
+    '-i',
+    input,
+    '-vn',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    '320k',
+    '-id3v2_version',
+    '3',
+    '-metadata',
+    `title=${cleanMeta(title)}`,
+    '-metadata',
+    `artist=${cleanMeta(artist)}`,
+    output,
+  ]);
+}
+
+async function remuxToMp4(input, output, job) {
+  if (job) {
+    job.status = 'processing';
+    job.stage = 'Wrapping the MP4';
+    job.progress = Math.max(job.progress, 91);
+  }
+  await runFfmpeg(['-i', input, '-c', 'copy', '-movflags', '+faststart', output]);
+}
+
+// Old leftovers from a previous run are not tied to any live job.
+try {
+  await fsp.rm(DOWNLOAD_ROOT, { recursive: true, force: true });
+} catch {
+  // Nothing to clean up.
+}

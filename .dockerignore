@@ -1,0 +1,10 @@
+node_modules
+dist
+.tools
+.git
+.env
+.env.*
+cookies*.txt
+*.log
+.preview
+.DS_Store
