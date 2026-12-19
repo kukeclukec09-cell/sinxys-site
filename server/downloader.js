@@ -314,6 +314,24 @@ const YT_CLIENT_SETS = [
 ];
 const RETRYABLE_CODES = new Set(['bot_check', 'no_formats', 'extract_failed']);
 const ytClientByUrl = new Map();
+const recentYtDlpErrors = [];
+
+function noteYtDlpError(clientSet, raw) {
+  const line =
+    String(raw || '')
+      .split('\n')
+      .map((item) => item.trim())
+      .filter((item) => /^error:|^warning:/i.test(item))
+      .slice(-2)
+      .join(' | ')
+      .slice(0, 300) || String(raw || '').trim().slice(-300);
+  recentYtDlpErrors.push({ client: clientSet || 'default', line, at: new Date().toISOString() });
+  while (recentYtDlpErrors.length > 8) recentYtDlpErrors.shift();
+}
+
+export function recentToolErrors() {
+  return [...recentYtDlpErrors];
+}
 
 function ytArgOrder(preferred) {
   const all = [...YT_CLIENT_SETS];
@@ -363,7 +381,15 @@ function parseYtDlpError(raw, platform = null) {
       .find((line) => /^error:/i.test(line)) || text.trim().split('\n').pop() || '';
   const detail = firstLine.replace(/^error:\s*/i, '').replace(/\s+/g, ' ').slice(0, 240) || null;
 
-  if (/sign in to confirm|not a bot|cookies|bot check|login required|please sign in|registered users|failed to extract any player response/.test(lower)) {
+  if (/age.restrict|confirm your age|inappropriate for some users|age-gated/.test(lower)) {
+    return new UserError(
+      'That video is age-restricted.',
+      'This downloader only works with public videos that do not need a sign-in.',
+      422,
+      'age_restricted',
+    );
+  }
+  if (/sign in to confirm|not a bot|bot check|login required|please sign in|registered users|failed to extract any player response/.test(lower)) {
     return new UserError('YouTube is blocking this server right now.', botCheckDetail(), 502, 'bot_check');
   }
   if (/ip address is blocked|blocked from accessing/.test(lower)) {
@@ -380,14 +406,6 @@ function parseYtDlpError(raw, platform = null) {
       'It may be private, deleted, or region-locked. Check the link and try again.',
       422,
       'unavailable',
-    );
-  }
-  if (/age.restrict|confirm your age|inappropriate for some users|age-gated/.test(lower)) {
-    return new UserError(
-      'That video is age-restricted.',
-      'This downloader only works with public videos that do not need a sign-in.',
-      422,
-      'age_restricted',
     );
   }
   if (/members.only|join this channel|paid|purchase|rental/.test(lower)) {
@@ -460,8 +478,10 @@ async function fetchInfo(target) {
       throw new UserError('That link took too long to answer.', 'Try again in a moment.', 504, 'timeout');
     }
     if (result.code !== 0) {
-      const error = parseYtDlpError(result.stderr || result.stdout, target.platform);
+      const raw = result.stderr || result.stdout;
+      const error = parseYtDlpError(raw, target.platform);
       lastError = error;
+      if (target.platform === 'youtube') noteYtDlpError(ytArg, raw);
       if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
         console.warn(`[sinxy] yt-dlp info failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
         continue;

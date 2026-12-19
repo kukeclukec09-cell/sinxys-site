@@ -11,6 +11,7 @@ import {
   getJob,
   getDownload,
   cookieStatus,
+  recentToolErrors,
 } from './downloader.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -30,7 +31,7 @@ app.use((req, res, next) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, name: "sinxy's site", youtubeCookies: cookieStatus() });
+  res.json({ ok: true, name: "sinxy's site", youtubeCookies: cookieStatus(), lastYtDlpErrors: recentToolErrors() });
 });
 
 app.post('/api/inspect', async (req, res, next) => {
