@@ -31,11 +31,30 @@ const YTDLP = resolveBinary('YTDLP_PATH', 'yt-dlp', 'yt-dlp');
 const FFMPEG = resolveBinary('FFMPEG_PATH', 'ffmpeg', 'ffmpeg');
 const FFMPEG_LOCATION = FFMPEG.includes(path.sep) ? FFMPEG : null;
 
+const COOKIE_STATUS = { configured: false, source: null, rows: 0, youtube: 0, signedIn: false, valid: false };
+const AUTH_COOKIE = /^(SID|HSID|SSID|APISID|SAPISID|LOGIN_INFO|__Secure-1PSID|__Secure-3PSID|__Secure-1PAPISID|__Secure-3PAPISID)$/;
+
+function readCookieStats(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'));
+  const rows = lines.map((line) => line.split('\t')).filter((parts) => parts.length >= 7);
+  const ytRows = rows.filter((parts) => /(^|\.)(youtube\.com|google\.com)$/i.test(parts[0].trim()));
+  return {
+    rows: rows.length,
+    youtube: ytRows.length,
+    signedIn: ytRows.some((parts) => AUTH_COOKIE.test(parts[5].trim())),
+  };
+}
+
 function resolveCookies() {
   const raw = String(process.env.YTDLP_COOKIES_CONTENT || '').trim();
   const encoded = String(process.env.YTDLP_COOKIES_B64 || '').trim();
   let text = raw;
   if (!text && encoded) {
+    COOKIE_STATUS.configured = true;
+    COOKIE_STATUS.source = 'YTDLP_COOKIES_B64';
     try {
       text = Buffer.from(encoded, 'base64').toString('utf8').trim();
     } catch {
@@ -44,8 +63,11 @@ function resolveCookies() {
     }
   }
   if (text) {
+    COOKIE_STATUS.configured = true;
+    COOKIE_STATUS.source = 'YTDLP_COOKIES_CONTENT';
     if (!text.includes('\n') && text.includes('\\n')) text = text.replace(/\\n/g, '\n');
     if (!/^#\s*Netscape/i.test(text) && /\t/.test(text)) text = `# Netscape HTTP Cookie File\n${text}`;
+    Object.assign(COOKIE_STATUS, readCookieStats(text));
     const file = path.join(os.tmpdir(), `sinxy-cookies-${process.pid}.txt`);
     try {
       fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`, { mode: 0o600 });
@@ -54,7 +76,12 @@ function resolveCookies() {
       console.warn(`[sinxy] Could not write cookies from env: ${error.message}`);
     }
   }
-  return process.env.YTDLP_COOKIES ? path.resolve(ROOT, process.env.YTDLP_COOKIES) : null;
+  const filePath = process.env.YTDLP_COOKIES ? path.resolve(ROOT, process.env.YTDLP_COOKIES) : null;
+  if (filePath) {
+    COOKIE_STATUS.configured = true;
+    COOKIE_STATUS.source = 'YTDLP_COOKIES';
+  }
+  return filePath;
 }
 
 const COOKIES = resolveCookies();
@@ -62,6 +89,27 @@ const PROXY = process.env.YTDLP_PROXY || null;
 const HAS_COOKIES = Boolean(COOKIES && fs.existsSync(COOKIES));
 if (COOKIES && !HAS_COOKIES) {
   console.warn(`[sinxy] YTDLP_COOKIES points to a missing file: ${COOKIES}`);
+}
+if (HAS_COOKIES && COOKIE_STATUS.rows === 0) {
+  try {
+    Object.assign(COOKIE_STATUS, readCookieStats(fs.readFileSync(COOKIES, 'utf8')));
+  } catch {
+    // Leave the stats empty.
+  }
+}
+COOKIE_STATUS.valid = HAS_COOKIES && COOKIE_STATUS.youtube > 0;
+console.log(
+  `[sinxy] YouTube cookies: ${
+    HAS_COOKIES
+      ? `loaded from ${COOKIE_STATUS.source} (${COOKIE_STATUS.youtube} YouTube cookie lines, signed in: ${COOKIE_STATUS.signedIn ? 'yes' : 'no'})`
+      : COOKIE_STATUS.configured
+        ? 'set but the cookie file is missing'
+        : 'not set'
+  }`,
+);
+
+export function cookieStatus() {
+  return { ...COOKIE_STATUS };
 }
 
 export class UserError extends Error {
@@ -255,16 +303,50 @@ function runTool(command, args, { timeoutMs, onLine } = {}) {
   });
 }
 
-function baseArgs(platform) {
+// YouTube client sets to try, in order. `null` lets yt-dlp pick its own
+// current defaults (which change between yt-dlp releases and fit cookies).
+// If one client set is refused by YouTube, the next one is tried.
+const YT_CLIENT_SETS = [
+  null,
+  'youtube:player_client=tv_samsung,tv,web_embedded,web_safari',
+  'youtube:player_client=tv,web_safari,web',
+  'youtube:player_client=android_vr,tv_samsung,tv',
+];
+const RETRYABLE_CODES = new Set(['bot_check', 'no_formats', 'extract_failed']);
+const ytClientByUrl = new Map();
+
+function ytArgOrder(preferred) {
+  const all = [...YT_CLIENT_SETS];
+  const index = all.indexOf(preferred ?? null);
+  if (index > 0) {
+    all.splice(index, 1);
+    all.unshift(preferred);
+  }
+  return all;
+}
+
+function baseArgs(platform, ytArg = null) {
   const args = ['--no-playlist', '--no-warnings', '--color', 'no_color'];
   if (platform === 'youtube') {
     args.push('--js-runtimes', `node:${process.execPath}`);
-    // Without this, YouTube can answer with only the 360p file.
-    args.push('--extractor-args', 'youtube:player_client=tv,web_safari,web');
+    if (ytArg) args.push('--extractor-args', ytArg);
   }
   if (HAS_COOKIES) args.push('--cookies', COOKIES);
   if (PROXY) args.push('--proxy', PROXY);
   return args;
+}
+
+function botCheckDetail() {
+  if (!HAS_COOKIES) {
+    return 'YouTube asks this server to prove it is not a robot, and no YouTube cookies are set. Add YTDLP_COOKIES_CONTENT in the server settings (see .env.example), then redeploy.';
+  }
+  if (!COOKIE_STATUS.valid) {
+    return 'The YouTube cookies on the server could not be read. Export a fresh cookies.txt file while signed in to YouTube, put it in YTDLP_COOKIES_CONTENT, then redeploy.';
+  }
+  if (!COOKIE_STATUS.signedIn) {
+    return 'The YouTube cookies on the server are not from a signed-in YouTube session. Export fresh cookies while signed in to YouTube, update YTDLP_COOKIES_CONTENT, then redeploy.';
+  }
+  return 'The YouTube cookies on the server were refused by YouTube. Export fresh cookies while signed in to YouTube, update YTDLP_COOKIES_CONTENT, then redeploy.';
 }
 
 /* ------------------------------------------------------------------ */
@@ -282,12 +364,7 @@ function parseYtDlpError(raw, platform = null) {
   const detail = firstLine.replace(/^error:\s*/i, '').replace(/\s+/g, ' ').slice(0, 240) || null;
 
   if (/sign in to confirm|not a bot|cookies|bot check|login required|please sign in|registered users|failed to extract any player response/.test(lower)) {
-    return new UserError(
-      'YouTube is blocking this server right now.',
-      'YouTube asks this server to prove it is not a robot. If you run this site yourself, add YouTube cookies (YTDLP_COOKIES_CONTENT in the server settings, see .env.example).',
-      502,
-      'bot_check',
-    );
+    return new UserError('YouTube is blocking this server right now.', botCheckDetail(), 502, 'bot_check');
   }
   if (/ip address is blocked|blocked from accessing/.test(lower)) {
     return new UserError(
@@ -366,51 +443,67 @@ function parseYtDlpError(raw, platform = null) {
 /* ------------------------------------------------------------------ */
 
 async function fetchInfo(target) {
-  let result;
-  try {
-    result = await runTool(YTDLP, [...baseArgs(target.platform), '--dump-single-json', '--skip-download', target.url], {
-      timeoutMs: PROBE_TIMEOUT_MS,
-    });
-  } catch (error) {
-    throw toolError(error);
-  }
+  const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
+  let lastError = null;
 
-  if (result.timedOut) {
-    throw new UserError('That link took too long to answer.', 'Try again in a moment.', 504, 'timeout');
-  }
-  if (result.code !== 0) throw parseYtDlpError(result.stderr || result.stdout, target.platform);
+  for (const ytArg of candidates) {
+    let result;
+    try {
+      result = await runTool(YTDLP, [...baseArgs(target.platform, ytArg), '--dump-single-json', '--skip-download', target.url], {
+        timeoutMs: PROBE_TIMEOUT_MS,
+      });
+    } catch (error) {
+      throw toolError(error);
+    }
 
-  let info;
-  try {
-    info = JSON.parse(result.stdout.trim());
-  } catch {
-    throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
-  }
+    if (result.timedOut) {
+      throw new UserError('That link took too long to answer.', 'Try again in a moment.', 504, 'timeout');
+    }
+    if (result.code !== 0) {
+      const error = parseYtDlpError(result.stderr || result.stdout, target.platform);
+      lastError = error;
+      if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
+        console.warn(`[sinxy] yt-dlp info failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
+        continue;
+      }
+      throw error;
+    }
 
-  if (!info || typeof info !== 'object') {
-    throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
-  }
-  if (info._type === 'playlist' || Array.isArray(info.entries)) {
-    if (target.platform === 'tiktok') {
+    let info;
+    try {
+      info = JSON.parse(result.stdout.trim());
+    } catch {
+      throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
+    }
+
+    if (!info || typeof info !== 'object') {
+      throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
+    }
+    if (info._type === 'playlist' || Array.isArray(info.entries)) {
+      if (target.platform === 'tiktok') {
+        throw new UserError(
+          'That TikTok post does not hold a single video.',
+          'Photo slideshows and profiles are not supported. Paste a video post link.',
+          400,
+          'not_single',
+        );
+      }
       throw new UserError(
-        'That TikTok post does not hold a single video.',
-        'Photo slideshows and profiles are not supported. Paste a video post link.',
+        'That link points to a playlist, not one video.',
+        'Paste the link of a single YouTube video.',
         400,
         'not_single',
       );
     }
-    throw new UserError(
-      'That link points to a playlist, not one video.',
-      'Paste the link of a single YouTube video.',
-      400,
-      'not_single',
-    );
-  }
-  if (info.is_live) {
-    throw new UserError('Live streams cannot be saved.', 'Try again once the stream has ended.', 422, 'live');
+    if (info.is_live) {
+      throw new UserError('Live streams cannot be saved.', 'Try again once the stream has ended.', 422, 'live');
+    }
+
+    if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
+    return info;
   }
 
-  return info;
+  throw lastError || new UserError('We could not pull anything from that link.', 'Check that the link is public and try again.', 502, 'extract_failed');
 }
 
 function getDims(format) {
@@ -670,8 +763,8 @@ let activeJobs = 0;
 
 export function createJob({ url, mode, quality }) {
   const target = normalizeUrl(url);
-  if (!['mp3', 'mp4', 'both'].includes(mode)) {
-    throw new UserError('Pick MP3, MP4, or both.', null, 400, 'bad_mode');
+  if (!['mp3', 'mp4'].includes(mode)) {
+    throw new UserError('Pick MP3 or MP4.', null, 400, 'bad_mode');
   }
   const wantedQuality = quality === '1440' ? '1440' : '1080';
   const openJobs = [...jobs.values()].filter((job) => !['done', 'error'].includes(job.status)).length;
@@ -900,25 +993,25 @@ async function executeJob(job) {
   }
 
   await addFile(job, 'video', mp4Path, `${base} (${plan.label}).mp4`);
-
-  if (job.mode === 'both') {
-    const mp3Path = path.join(dir, 'audio.mp3');
-    job.status = 'processing';
-    job.stage = 'Lifting the MP3';
-    job.progress = Math.max(job.progress, 92);
-    await convertToMp3(mp4Path, mp3Path, job.title, job.uploader || '', job);
-    await addFile(job, 'audio', mp3Path, `${base}.mp3`);
-  }
 }
 
-async function downloadAudioOnly(job, target, dir) {
-  const args = [
-    ...baseArgs(target.platform),
+function downloadArgs(job, target, dir, extra) {
+  return (ytArg) => [
+    ...baseArgs(target.platform, ytArg),
     '--newline',
     '--progress',
     '--progress-template',
     `download:${PROGRESS_PREFIX}%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s`,
     ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
+    ...extra,
+    '-o',
+    path.join(dir, 'source.%(ext)s'),
+    target.url,
+  ];
+}
+
+async function downloadAudioOnly(job, target, dir) {
+  const build = downloadArgs(job, target, dir, [
     '-f',
     'bestaudio/best',
     '-x',
@@ -927,30 +1020,18 @@ async function downloadAudioOnly(job, target, dir) {
     '--audio-quality',
     '320K',
     '--add-metadata',
-    '-o',
-    path.join(dir, 'source.%(ext)s'),
-    target.url,
-  ];
-  await runDownload(job, args, 1);
+  ]);
+  await runDownload(job, target, build, 1);
 }
 
 async function downloadVideo(job, target, dir, plan) {
-  const args = [
-    ...baseArgs(target.platform),
-    '--newline',
-    '--progress',
-    '--progress-template',
-    `download:${PROGRESS_PREFIX}%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s`,
-    ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
+  const build = downloadArgs(job, target, dir, [
     '--merge-output-format',
     'mp4',
     '-f',
     plan.selector,
-    '-o',
-    path.join(dir, 'source.%(ext)s'),
-    target.url,
-  ];
-  await runDownload(job, args, plan.expectedFiles);
+  ]);
+  await runDownload(job, target, build, plan.expectedFiles);
 }
 
 function numOrNull(value) {
@@ -994,25 +1075,45 @@ function trackProgress(job, line, state, expectedFiles) {
   }
 }
 
-async function runDownload(job, args, expectedFiles) {
-  const state = new Map();
-  const result = await runTool(YTDLP, args, {
-    timeoutMs: DOWNLOAD_TIMEOUT_MS,
-    onLine: (line) => {
-      if (line.startsWith(PROGRESS_PREFIX)) {
-        trackProgress(job, line, state, expectedFiles);
-      } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
-        job.status = 'processing';
-        job.progress = Math.max(job.progress, 90);
-        job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
-      }
-    },
-  });
+async function runDownload(job, target, buildArgs, expectedFiles) {
+  const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
+  let lastError = null;
 
-  if (result.timedOut) {
-    throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
+  for (let attempt = 0; attempt < candidates.length; attempt += 1) {
+    const ytArg = candidates[attempt];
+    if (attempt > 0) job.progress = 4;
+    const state = new Map();
+    const result = await runTool(YTDLP, buildArgs(ytArg), {
+      timeoutMs: DOWNLOAD_TIMEOUT_MS,
+      onLine: (line) => {
+        if (line.startsWith(PROGRESS_PREFIX)) {
+          trackProgress(job, line, state, expectedFiles);
+        } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
+          job.status = 'processing';
+          job.progress = Math.max(job.progress, 90);
+          job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
+        }
+      },
+    });
+
+    if (result.timedOut) {
+      throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
+    }
+    if (result.code === 0) {
+      if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
+      return;
+    }
+
+    const error = parseYtDlpError(result.stderr || result.stdout, job.platform);
+    lastError = error;
+    if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
+      console.warn(`[sinxy] yt-dlp download failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
+      continue;
+    }
+    throw error;
   }
-  if (result.code !== 0) throw parseYtDlpError(result.stderr || result.stdout, job.platform);
+
+  throw lastError || new UserError('We could not pull anything from that link.', 'Check that the link is public and try again.', 502, 'extract_failed');
 }
 
 async function resolveOutput(dir, preferredExt) {

@@ -22,25 +22,17 @@ const MODES = [
   {
     id: 'mp4',
     title: 'MP4',
-    subtitle: 'Video only',
+    subtitle: 'Video with sound',
     detail: 'The clip as an MP4.',
     Icon: VideoIcon,
   },
-  {
-    id: 'both',
-    title: 'Both',
-    subtitle: 'MP4 + MP3',
-    detail: 'Video with sound, plus an MP3.',
-    Icon: BothIcon,
-  },
 ];
 
-const MODE_SHORT = { mp3: 'MP3 · 320 kbps', mp4: 'MP4', both: 'MP4 + MP3' };
+const MODE_SHORT = { mp3: 'MP3 · 320 kbps', mp4: 'MP4' };
 const TICKER_ITEMS = [
   'MP3 · 320 kbps',
   'MP4 · 1080p',
   'MP4 · 1440p',
-  'MP3 + MP4, two files',
   'TikTok · no watermark',
   'YouTube · Shorts too',
 ];
@@ -127,16 +119,6 @@ function VideoIcon(props) {
     <Stroke {...props}>
       <rect x="3" y="5" width="18" height="14" rx="3" />
       <path d="m10 9 5 3-5 3V9Z" fill="currentColor" stroke="none" />
-    </Stroke>
-  );
-}
-
-function BothIcon(props) {
-  return (
-    <Stroke {...props}>
-      <rect x="7" y="7" width="13" height="12" rx="2.5" />
-      <path d="M4 15V6.5A2.5 2.5 0 0 1 6.5 4H15" />
-      <path d="m11.5 11 4 2.5-4 2.5v-5Z" fill="currentColor" stroke="none" />
     </Stroke>
   );
 }
@@ -390,7 +372,7 @@ function OrbArt() {
       </svg>
 
       <span className="orb__pin orb__pin--a">1080p / 1440p</span>
-      <span className="orb__pin orb__pin--b">MP3 · MP4 · BOTH</span>
+      <span className="orb__pin orb__pin--b">MP3 / MP4</span>
     </div>
   );
 }
@@ -1040,11 +1022,7 @@ export default function App() {
                               </div>
                             </div>
                             <p className="result__sub">
-                              {job.mode === 'both'
-                                ? 'Your MP4 with sound and your MP3 are ready.'
-                                : job.mode === 'mp3'
-                                  ? 'Your MP3 is mixed and ready.'
-                                  : 'Your MP4 with sound is ready.'}
+                              {job.mode === 'mp3' ? 'Your MP3 is mixed and ready.' : 'Your MP4 with sound is ready.'}
                             </p>
                             {job.qualityNote ? (
                               <p className="result__note">
@@ -1053,51 +1031,23 @@ export default function App() {
                               </p>
                             ) : null}
 
-                            {(() => {
-                              const kindForMode = job.mode === 'mp4' ? 'video' : job.mode === 'mp3' ? 'audio' : null;
-                              const primaryKinds = job.mode === 'both' ? ['video'] : [kindForMode];
-                              const secondaryKinds = job.mode === 'both' ? ['audio'] : [];
-                              return (
-                                <>
-                                  {job.files
-                                    .filter((file) => primaryKinds.includes(file.kind))
-                                    .map((file) => (
-                                      <a
-                                        className="save-primary"
-                                        key={file.kind}
-                                        href={`/api/jobs/${job.id}/file/${file.kind}`}
-                                        download
-                                      >
-                                        {file.kind === 'video' ? <VideoIcon size={22} /> : <AudioIcon size={22} />}
-                                        <span className="save-copy">
-                                          <strong>Save {file.label}</strong>
-                                          <small>
-                                            {file.filename} · {formatBytes(file.size)}
-                                          </small>
-                                        </span>
-                                        <ArrowIcon className="save-arrow" size={20} />
-                                      </a>
-                                    ))}
-                                  {secondaryKinds.length ? (
-                                    <div className="save-secondary-row">
-                                      {job.files
-                                        .filter((file) => secondaryKinds.includes(file.kind))
-                                        .map((file) => (
-                                          <a
-                                            className="save-secondary"
-                                            key={file.kind}
-                                            href={`/api/jobs/${job.id}/file/${file.kind}`}
-                                            download
-                                          >
-                                            <AudioIcon size={17} />
-                                            Save MP3 only <span>{formatBytes(file.size)}</span>
-                                          </a>
-                                        ))}
-                                    </div>
-                                  ) : null}
-                                </>
-                              );
-                            })()}
+                            {job.files.map((file) => (
+                              <a
+                                className="save-primary"
+                                key={file.kind}
+                                href={`/api/jobs/${job.id}/file/${file.kind}`}
+                                download
+                              >
+                                {file.kind === 'video' ? <VideoIcon size={22} /> : <AudioIcon size={22} />}
+                                <span className="save-copy">
+                                  <strong>Save {file.label}</strong>
+                                  <small>
+                                    {file.filename} · {formatBytes(file.size)}
+                                  </small>
+                                </span>
+                                <ArrowIcon className="save-arrow" size={20} />
+                              </a>
+                            ))}
                           </div>
                         ) : null}
                       </>
@@ -1131,7 +1081,7 @@ export default function App() {
                     <span className="steps__num">02</span>
                     <div>
                       <h3>Pick your take</h3>
-                      <p>Sound only, picture only, or both. Then choose 1080p or 1440p for video. We use the best clean format the link offers.</p>
+                      <p>Sound only as MP3, or video with sound as MP4. Then choose 1080p or 1440p for video. We use the best clean format the link offers.</p>
                     </div>
                   </li>
                   <li>
