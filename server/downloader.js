@@ -344,6 +344,9 @@ const YT_CLIENT_SETS = [
 ];
 const RETRYABLE_CODES = new Set(['bot_check', 'no_formats', 'extract_failed']);
 const ytClientByUrl = new Map();
+// The client set that last gave full HD for any video. New links start with it
+// instead of re-learning (and re-probing) from scratch every time.
+let preferredYtClient;
 const recentYtDlpErrors = [];
 
 function noteYtDlpError(clientSet, raw) {
@@ -366,6 +369,10 @@ function noteYtDlpNote(clientSet, line) {
 
 export function recentToolErrors() {
   return [...recentYtDlpErrors];
+}
+
+function clientFor(url) {
+  return ytClientByUrl.has(url) ? ytClientByUrl.get(url) : preferredYtClient;
 }
 
 function ytArgOrder(preferred) {
@@ -509,7 +516,7 @@ async function fetchInfo(target) {
   let proxy = await proxyFor(target.platform);
 
   for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
-    const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
+    const candidates = target.platform === 'youtube' ? ytArgOrder(clientFor(target.url)) : [null];
     let lastError = null;
     // YouTube often answers "fine" but only lists a 360p file on some clients.
     // We remember the best answer and keep trying the other clients.
@@ -578,6 +585,7 @@ async function fetchInfo(target) {
           continue;
         }
         ytClientByUrl.set(target.url, ytArg);
+        preferredYtClient = ytArg;
       }
       return info;
     }
@@ -1186,14 +1194,36 @@ function armCleanup(job) {
   timer.unref?.();
 }
 
+function mark(job, label) {
+  (job._marks ||= [['start', job.startedAt || Date.now()]]).push([label, Date.now()]);
+}
+
+function logTimings(job, outcome) {
+  const marks = job._marks || [];
+  let prev = job.startedAt || job.createdAt;
+  const parts = marks.slice(1).map(([label, at]) => {
+    const part = `${label} ${((at - prev) / 1000).toFixed(1)}s`;
+    prev = at;
+    return part;
+  });
+  const waited = ((job.startedAt || job.createdAt) - job.createdAt) / 1000;
+  console.log(
+    `[sinxy] job ${job.id.slice(0, 8)} ${job.platform}/${job.mode} ${outcome}: waited ${waited.toFixed(1)}s, ${parts.join(', ')}, total ${((Date.now() - job.createdAt) / 1000).toFixed(1)}s`,
+  );
+}
+
 async function runJob(job) {
+  job.startedAt = Date.now();
   try {
     await executeJob(job);
+    mark(job, 'finish');
+    logTimings(job, 'done');
     job.status = 'done';
     job.stage = 'Ready to save';
     job.progress = 100;
     job.finishedAt = Date.now();
   } catch (error) {
+    logTimings(job, `failed (${error.code || 'error'})`);
     job.status = 'error';
     job.stage = 'Stopped';
     job.error = toPublicError(error);
@@ -1259,6 +1289,7 @@ async function executeJob(job) {
     job.uploader = uploader ? uploader.trim() : null;
   }
 
+  mark(job, 'lookup');
   const dir = path.join(DOWNLOAD_ROOT, job.id);
   await fsp.mkdir(dir, { recursive: true });
   job._dir = dir;
@@ -1270,6 +1301,7 @@ async function executeJob(job) {
     job.progress = 4;
 
     await downloadAudioOnly(job, target, dir);
+    mark(job, 'download');
     const found = await resolveOutput(dir, 'mp3');
     const mp3Path = path.join(dir, 'audio.mp3');
     if (found !== mp3Path) {
@@ -1313,6 +1345,7 @@ async function executeJob(job) {
     job.plan = fallback;
     await downloadVideo(job, target, dir, fallback);
   }
+  mark(job, 'download');
   const found = await resolveOutput(dir, 'mp4');
   const mp4Path = path.join(dir, 'video.mp4');
   if (found !== mp4Path) {
@@ -1358,23 +1391,42 @@ async function probeShortSide(file) {
   }
 }
 
-function downloadArgs(job, target, dir, extra) {
+function downloadArgs(job, target, dir, extra, infoFile = null) {
   return (ytArg, proxy) => [
     ...baseArgs(target.platform, ytArg, proxy),
     '--newline',
     '--progress',
     '--progress-template',
     `download:${PROGRESS_PREFIX}%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s`,
+    // YouTube slows down plain single-stream downloads. Asking for the file in
+    // chunks and several fragments at once keeps it fast. TikTok is untouched.
+    ...(target.platform === 'youtube' ? ['--concurrent-fragments', '4', '--http-chunk-size', '10M'] : []),
     ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
     ...extra,
     '-o',
     path.join(dir, 'source.%(ext)s'),
-    target.url,
+    // With the saved info, yt-dlp skips looking the video up a second time.
+    ...(infoFile ? ['--load-info-json', infoFile] : [target.url]),
   ];
 }
 
+// Saves the info we already fetched so the download does not repeat the slow
+// lookup. Only for YouTube links we have looked at in the last few minutes.
+async function saveInfoFile(target, dir) {
+  if (target.platform !== 'youtube') return null;
+  const cached = infoCache.get(target.url);
+  if (!cached || cached.expires <= Date.now()) return null;
+  try {
+    const file = path.join(dir, 'info.json');
+    await fsp.writeFile(file, JSON.stringify(cached.info));
+    return file;
+  } catch {
+    return null;
+  }
+}
+
 async function downloadAudioOnly(job, target, dir) {
-  const build = downloadArgs(job, target, dir, [
+  const audioExtra = [
     '-f',
     'bestaudio/best',
     '-x',
@@ -1383,21 +1435,27 @@ async function downloadAudioOnly(job, target, dir) {
     '--audio-quality',
     '320K',
     '--add-metadata',
-  ]);
+  ];
+  const build = downloadArgs(job, target, dir, audioExtra);
+  const infoFile = await saveInfoFile(target, dir);
+  const buildFast = infoFile ? downloadArgs(job, target, dir, audioExtra, infoFile) : null;
   const proxy = await proxyFor(target.platform);
-  await runDownload(job, target, build, 1, proxy);
+  await runDownload(job, target, build, 1, proxy, buildFast);
 }
 
 async function downloadVideo(job, target, dir, plan) {
-  const build = downloadArgs(job, target, dir, [
+  const videoExtra = [
     '--merge-output-format',
     'mp4',
     '-f',
     plan.selector,
     ...(plan.sort ? ['-S', plan.sort] : []),
-  ]);
+  ];
+  const build = downloadArgs(job, target, dir, videoExtra);
+  const infoFile = await saveInfoFile(target, dir);
+  const buildFast = infoFile ? downloadArgs(job, target, dir, videoExtra, infoFile) : null;
   const proxy = await proxyFor(target.platform);
-  await runDownload(job, target, build, plan.expectedFiles, proxy);
+  await runDownload(job, target, build, plan.expectedFiles, proxy, buildFast);
 }
 
 function numOrNull(value) {
@@ -1441,11 +1499,39 @@ function trackProgress(job, line, state, expectedFiles) {
   }
 }
 
-async function runDownload(job, target, buildArgs, expectedFiles, initialProxy = null) {
+function progressReader(job, expectedFiles, state) {
+  return (line) => {
+    if (line.startsWith(PROGRESS_PREFIX)) {
+      trackProgress(job, line, state, expectedFiles);
+    } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
+      job.status = 'processing';
+      job.progress = Math.max(job.progress, 90);
+      job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
+    }
+  };
+}
+
+async function runDownload(job, target, buildArgs, expectedFiles, initialProxy = null, buildFast = null) {
   let proxy = initialProxy;
 
+  // Fast path: reuse the info we already have. If it fails for any reason we
+  // fall back to the normal path below, so the worst case is the old behavior.
+  if (buildFast) {
+    const result = await runTool(YTDLP, buildFast(null, proxy), {
+      timeoutMs: DOWNLOAD_TIMEOUT_MS,
+      onLine: progressReader(job, expectedFiles, new Map()),
+    });
+    if (result.timedOut) {
+      throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
+    }
+    if (result.code === 0) return;
+    noteYtDlpNote('saved-info', `Fast download failed, retrying the normal way: ${String(result.stderr || result.stdout).trim().split('\n').pop()}`);
+    console.warn('[sinxy] Download with saved info failed; retrying with a fresh lookup.');
+    job.progress = 4;
+  }
+
   for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
-    const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
+    const candidates = target.platform === 'youtube' ? ytArgOrder(clientFor(target.url)) : [null];
     let lastError = null;
 
     for (let attempt = 0; attempt < candidates.length; attempt += 1) {
@@ -1454,15 +1540,7 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
       const state = new Map();
       const result = await runTool(YTDLP, buildArgs(ytArg, proxy), {
         timeoutMs: DOWNLOAD_TIMEOUT_MS,
-        onLine: (line) => {
-          if (line.startsWith(PROGRESS_PREFIX)) {
-            trackProgress(job, line, state, expectedFiles);
-          } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
-            job.status = 'processing';
-            job.progress = Math.max(job.progress, 90);
-            job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
-          }
-        },
+        onLine: progressReader(job, expectedFiles, state),
       });
 
       if (result.timedOut) {
