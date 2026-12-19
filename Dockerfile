@@ -18,7 +18,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --include=dev
 
 COPY index.html vite.config.js ./
 COPY public ./public
