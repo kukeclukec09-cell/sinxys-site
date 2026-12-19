@@ -6,6 +6,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { startWarpProxy, restartWarpProxy, warpProxyUrl, warpStatus } from './warp.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOWNLOAD_ROOT = path.join(os.tmpdir(), 'sinxy-downloads');
@@ -108,8 +109,11 @@ console.log(
   }`,
 );
 
+// Warm up the WARP proxy at boot so the first YouTube link is fast.
+void startWarpProxy();
+
 export function cookieStatus() {
-  return { ...COOKIE_STATUS };
+  return { ...COOKIE_STATUS, warp: warpStatus() };
 }
 
 export class UserError extends Error {
@@ -343,15 +347,25 @@ function ytArgOrder(preferred) {
   return all;
 }
 
-function baseArgs(platform, ytArg = null) {
+function baseArgs(platform, ytArg = null, proxy = PROXY) {
   const args = ['--no-playlist', '--no-warnings', '--color', 'no_color'];
   if (platform === 'youtube') {
     args.push('--js-runtimes', `node:${process.execPath}`);
     if (ytArg) args.push('--extractor-args', ytArg);
   }
-  if (HAS_COOKIES) args.push('--cookies', COOKIES);
-  if (PROXY) args.push('--proxy', PROXY);
+  // Cookies are not needed (and can get the account flagged) when YouTube
+  // traffic leaves through the automatic WARP proxy.
+  const usingAutoWarp = platform === 'youtube' && Boolean(proxy) && !PROXY;
+  if (HAS_COOKIES && !usingAutoWarp) args.push('--cookies', COOKIES);
+  if (proxy) args.push('--proxy', proxy);
   return args;
+}
+
+async function proxyFor(platform) {
+  if (PROXY) return PROXY;
+  if (platform !== 'youtube') return null;
+  const ready = await startWarpProxy();
+  return ready ? warpProxyUrl() : null;
 }
 
 function botCheckDetail() {
@@ -461,69 +475,80 @@ function parseYtDlpError(raw, platform = null) {
 /* ------------------------------------------------------------------ */
 
 async function fetchInfo(target) {
-  const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
-  let lastError = null;
+  let proxy = await proxyFor(target.platform);
 
-  for (const ytArg of candidates) {
-    let result;
-    try {
-      result = await runTool(YTDLP, [...baseArgs(target.platform, ytArg), '--dump-single-json', '--skip-download', target.url], {
-        timeoutMs: PROBE_TIMEOUT_MS,
-      });
-    } catch (error) {
-      throw toolError(error);
-    }
+  for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
+    const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
+    let lastError = null;
 
-    if (result.timedOut) {
-      throw new UserError('That link took too long to answer.', 'Try again in a moment.', 504, 'timeout');
-    }
-    if (result.code !== 0) {
-      const raw = result.stderr || result.stdout;
-      const error = parseYtDlpError(raw, target.platform);
-      lastError = error;
-      if (target.platform === 'youtube') noteYtDlpError(ytArg, raw);
-      if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
-        console.warn(`[sinxy] yt-dlp info failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
-        continue;
+    for (const ytArg of candidates) {
+      let result;
+      try {
+        result = await runTool(YTDLP, [...baseArgs(target.platform, ytArg, proxy), '--dump-single-json', '--skip-download', target.url], {
+          timeoutMs: PROBE_TIMEOUT_MS,
+        });
+      } catch (error) {
+        throw toolError(error);
       }
-      throw error;
-    }
 
-    let info;
-    try {
-      info = JSON.parse(result.stdout.trim());
-    } catch {
-      throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
-    }
+      if (result.timedOut) {
+        throw new UserError('That link took too long to answer.', 'Try again in a moment.', 504, 'timeout');
+      }
+      if (result.code !== 0) {
+        const raw = result.stderr || result.stdout;
+        const error = parseYtDlpError(raw, target.platform);
+        lastError = error;
+        if (target.platform === 'youtube') noteYtDlpError(ytArg, raw);
+        if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
+          console.warn(`[sinxy] yt-dlp info failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
+          continue;
+        }
+        throw error;
+      }
 
-    if (!info || typeof info !== 'object') {
-      throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
-    }
-    if (info._type === 'playlist' || Array.isArray(info.entries)) {
-      if (target.platform === 'tiktok') {
+      let info;
+      try {
+        info = JSON.parse(result.stdout.trim());
+      } catch {
+        throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
+      }
+
+      if (!info || typeof info !== 'object') {
+        throw new UserError('We could not read the info for that link.', 'Try again in a moment.', 502, 'bad_metadata');
+      }
+      if (info._type === 'playlist' || Array.isArray(info.entries)) {
+        if (target.platform === 'tiktok') {
+          throw new UserError(
+            'That TikTok post does not hold a single video.',
+            'Photo slideshows and profiles are not supported. Paste a video post link.',
+            400,
+            'not_single',
+          );
+        }
         throw new UserError(
-          'That TikTok post does not hold a single video.',
-          'Photo slideshows and profiles are not supported. Paste a video post link.',
+          'That link points to a playlist, not one video.',
+          'Paste the link of a single YouTube video.',
           400,
           'not_single',
         );
       }
-      throw new UserError(
-        'That link points to a playlist, not one video.',
-        'Paste the link of a single YouTube video.',
-        400,
-        'not_single',
-      );
-    }
-    if (info.is_live) {
-      throw new UserError('Live streams cannot be saved.', 'Try again once the stream has ended.', 422, 'live');
+      if (info.is_live) {
+        throw new UserError('Live streams cannot be saved.', 'Try again once the stream has ended.', 422, 'live');
+      }
+
+      if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
+      return info;
     }
 
-    if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
-    return info;
+    if (proxyTry === 0 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
+      console.warn('[sinxy] WARP exit address was refused; switching to a new one.');
+      const fresh = await restartWarpProxy();
+      proxy = fresh ? warpProxyUrl() : null;
+      continue;
+    }
+
+    throw lastError || new UserError('We could not pull anything from that link.', 'Check that the link is public and try again.', 502, 'extract_failed');
   }
-
-  throw lastError || new UserError('We could not pull anything from that link.', 'Check that the link is public and try again.', 502, 'extract_failed');
 }
 
 function getDims(format) {
@@ -1016,8 +1041,8 @@ async function executeJob(job) {
 }
 
 function downloadArgs(job, target, dir, extra) {
-  return (ytArg) => [
-    ...baseArgs(target.platform, ytArg),
+  return (ytArg, proxy) => [
+    ...baseArgs(target.platform, ytArg, proxy),
     '--newline',
     '--progress',
     '--progress-template',
@@ -1041,7 +1066,8 @@ async function downloadAudioOnly(job, target, dir) {
     '320K',
     '--add-metadata',
   ]);
-  await runDownload(job, target, build, 1);
+  const proxy = await proxyFor(target.platform);
+  await runDownload(job, target, build, 1, proxy);
 }
 
 async function downloadVideo(job, target, dir, plan) {
@@ -1051,7 +1077,8 @@ async function downloadVideo(job, target, dir, plan) {
     '-f',
     plan.selector,
   ]);
-  await runDownload(job, target, build, plan.expectedFiles);
+  const proxy = await proxyFor(target.platform);
+  await runDownload(job, target, build, plan.expectedFiles, proxy);
 }
 
 function numOrNull(value) {
@@ -1095,45 +1122,56 @@ function trackProgress(job, line, state, expectedFiles) {
   }
 }
 
-async function runDownload(job, target, buildArgs, expectedFiles) {
-  const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
-  let lastError = null;
+async function runDownload(job, target, buildArgs, expectedFiles, initialProxy = null) {
+  let proxy = initialProxy;
 
-  for (let attempt = 0; attempt < candidates.length; attempt += 1) {
-    const ytArg = candidates[attempt];
-    if (attempt > 0) job.progress = 4;
-    const state = new Map();
-    const result = await runTool(YTDLP, buildArgs(ytArg), {
-      timeoutMs: DOWNLOAD_TIMEOUT_MS,
-      onLine: (line) => {
-        if (line.startsWith(PROGRESS_PREFIX)) {
-          trackProgress(job, line, state, expectedFiles);
-        } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
-          job.status = 'processing';
-          job.progress = Math.max(job.progress, 90);
-          job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
-        }
-      },
-    });
+  for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
+    const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
+    let lastError = null;
 
-    if (result.timedOut) {
-      throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
+    for (let attempt = 0; attempt < candidates.length; attempt += 1) {
+      const ytArg = candidates[attempt];
+      if (attempt > 0 || proxyTry > 0) job.progress = 4;
+      const state = new Map();
+      const result = await runTool(YTDLP, buildArgs(ytArg, proxy), {
+        timeoutMs: DOWNLOAD_TIMEOUT_MS,
+        onLine: (line) => {
+          if (line.startsWith(PROGRESS_PREFIX)) {
+            trackProgress(job, line, state, expectedFiles);
+          } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
+            job.status = 'processing';
+            job.progress = Math.max(job.progress, 90);
+            job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
+          }
+        },
+      });
+
+      if (result.timedOut) {
+        throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
+      }
+      if (result.code === 0) {
+        if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
+        return;
+      }
+
+      const error = parseYtDlpError(result.stderr || result.stdout, job.platform);
+      lastError = error;
+      if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
+        console.warn(`[sinxy] yt-dlp download failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
+        continue;
+      }
+      throw error;
     }
-    if (result.code === 0) {
-      if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
-      return;
-    }
 
-    const error = parseYtDlpError(result.stderr || result.stdout, job.platform);
-    lastError = error;
-    if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
-      console.warn(`[sinxy] yt-dlp download failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
+    if (proxyTry === 0 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
+      console.warn('[sinxy] WARP exit address was refused during download; switching to a new one.');
+      const fresh = await restartWarpProxy();
+      proxy = fresh ? warpProxyUrl() : null;
       continue;
     }
-    throw error;
-  }
 
-  throw lastError || new UserError('We could not pull anything from that link.', 'Check that the link is public and try again.', 502, 'extract_failed');
+    throw lastError || new UserError('We could not pull anything from that link.', 'Check that the link is public and try again.', 502, 'extract_failed');
+  }
 }
 
 async function resolveOutput(dir, preferredExt) {

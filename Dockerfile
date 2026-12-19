@@ -7,12 +7,18 @@ ENV NODE_ENV=production \
     PORT=10000
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
+  && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg unzip \
   && rm -rf /var/lib/apt/lists/* \
   && curl -fsSL --retry 3 -o /usr/local/bin/yt-dlp \
        https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
   && chmod +x /usr/local/bin/yt-dlp \
+  && curl -fsSL --retry 3 -o /tmp/usque.zip \
+       https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip \
+  && unzip -q /tmp/usque.zip usque -d /usr/local/bin \
+  && rm /tmp/usque.zip \
+  && chmod +x /usr/local/bin/usque \
   && yt-dlp --version \
+  && usque version \
   && ffmpeg -version | head -n 1
 
 WORKDIR /app
