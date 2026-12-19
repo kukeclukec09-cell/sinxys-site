@@ -1207,8 +1207,15 @@ function logTimings(job, outcome) {
     return part;
   });
   const waited = ((job.startedAt || job.createdAt) - job.createdAt) / 1000;
+  let size = '';
+  const download = marks.find(([label]) => label === 'download');
+  const lookup = marks.find(([label]) => label === 'lookup');
+  if (job.bytes && download && lookup) {
+    const secs = Math.max(0.1, (download[1] - lookup[1]) / 1000);
+    size = `, pulled ${(job.bytes / 1048576).toFixed(1)} MB at ${(job.bytes / 1048576 / secs).toFixed(2)} MB/s`;
+  }
   console.log(
-    `[sinxy] job ${job.id.slice(0, 8)} ${job.platform}/${job.mode} ${outcome}: waited ${waited.toFixed(1)}s, ${parts.join(', ')}, total ${((Date.now() - job.createdAt) / 1000).toFixed(1)}s`,
+    `[sinxy] job ${job.id.slice(0, 8)} ${job.platform}/${job.mode} ${outcome}: waited ${waited.toFixed(1)}s, ${parts.join(', ')}${size}, total ${((Date.now() - job.createdAt) / 1000).toFixed(1)}s`,
   );
 }
 
@@ -1479,7 +1486,9 @@ function trackProgress(job, line, state, expectedFiles) {
 
   const previous = state.get(id);
   const nextFraction = fraction === null ? previous?.fraction ?? null : fraction;
-  state.set(id, { fraction: nextFraction });
+  state.set(id, { fraction: nextFraction, downloaded });
+  const sentBytes = [...state.values()].reduce((sum, item) => sum + (item.downloaded || 0), 0);
+  job.bytes = Math.max(job.bytes || 0, sentBytes);
 
   const values = [...state.values()];
   const done = values.filter((item) => item.fraction !== null && item.fraction >= 0.999).length;
