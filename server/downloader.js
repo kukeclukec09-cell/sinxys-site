@@ -1154,8 +1154,10 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
         return;
       }
 
-      const error = parseYtDlpError(result.stderr || result.stdout, job.platform);
+      const raw = result.stderr || result.stdout;
+      const error = parseYtDlpError(raw, job.platform);
       lastError = error;
+      if (target.platform === 'youtube') noteYtDlpError(ytArg, raw);
       if (target.platform === 'youtube' && RETRYABLE_CODES.has(error.code)) {
         console.warn(`[sinxy] yt-dlp download failed (${error.code}) with client set "${ytArg || 'default'}"; trying next.`);
         continue;
