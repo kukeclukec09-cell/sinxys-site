@@ -879,6 +879,12 @@ footer {
   border-color: rgba(140, 225, 255, 0.22);
 }
 
+.platform-hint--spotify {
+  color: #c9ffd9;
+  background: rgba(60, 220, 120, 0.08);
+  border-color: rgba(90, 230, 140, 0.26);
+}
+
 .link-box {
   display: flex;
   align-items: center;

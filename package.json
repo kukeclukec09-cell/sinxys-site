@@ -2,7 +2,7 @@
   "name": "sinxys-site",
   "version": "1.0.0",
   "private": true,
-  "description": "sinxy's site - a YouTube and TikTok downloader.",
+  "description": "sinxy's site - a YouTube, TikTok, and Spotify downloader.",
   "type": "module",
   "scripts": {
     "dev": "NODE_ENV=development node server/index.js",

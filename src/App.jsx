@@ -9,6 +9,10 @@ const SAMPLES = {
     label: 'a YouTube clip',
     url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
   },
+  spotify: {
+    label: 'a Spotify song',
+    url: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+  },
 };
 
 const MODES = [
@@ -35,6 +39,7 @@ const TICKER_ITEMS = [
   'MP4 · 1440p',
   'TikTok · no watermark',
   'YouTube · Shorts too',
+  'Spotify · songs as MP3',
 ];
 
 /* ------------------------------------------------------------------ */
@@ -150,6 +155,16 @@ function PlatformIcon({ platform }) {
       </svg>
     );
   }
+  if (platform === 'spotify') {
+    return (
+      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false">
+        <circle cx="12" cy="12" r="10.5" fill="currentColor" />
+        <path d="M6.6 9.4c3.7-1.1 7.9-.8 11 .9" fill="none" stroke="#0a0614" strokeWidth="1.9" strokeLinecap="round" />
+        <path d="M7.2 12.5c3.1-.9 6.4-.6 9.1.9" fill="none" stroke="#0a0614" strokeWidth="1.6" strokeLinecap="round" />
+        <path d="M7.9 15.3c2.5-.7 5-.4 7.2.8" fill="none" stroke="#0a0614" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
   return null;
 }
 
@@ -187,12 +202,14 @@ function qualityValue(label) {
 function detectPlatform(text) {
   if (/youtu\.?be/i.test(text)) return 'youtube';
   if (/tiktok/i.test(text)) return 'tiktok';
+  if (/spotify/i.test(text)) return 'spotify';
   return null;
 }
 
 function platformName(platform) {
   if (platform === 'youtube') return 'YouTube';
   if (platform === 'tiktok') return 'TikTok';
+  if (platform === 'spotify') return 'Spotify';
   return 'Link';
 }
 
@@ -213,10 +230,13 @@ function normalizeError(error) {
 
 function validateLink(value) {
   if (!value) {
-    return { message: 'Paste a link first.', detail: 'Copy a YouTube or TikTok video link and drop it in the box above.' };
+    return { message: 'Paste a link first.', detail: 'Copy a YouTube or TikTok video link, or a Spotify song link, and drop it in the box above.' };
   }
-  if (!/(youtube\.com|youtu\.be|tiktok\.com)/i.test(value)) {
-    return { message: 'That link is not from YouTube or TikTok.', detail: 'Paste a full youtube.com, youtu.be, or tiktok.com video link.' };
+  if (!/(youtube\.com|youtu\.be|tiktok\.com|spotify\.com|spotify\.link)/i.test(value)) {
+    return {
+      message: 'That link is not from YouTube, TikTok, or Spotify.',
+      detail: 'Paste a full youtube.com, youtu.be, tiktok.com, or open.spotify.com link.',
+    };
   }
   return null;
 }
@@ -569,6 +589,7 @@ export default function App() {
       }
       if (controller.signal.aborted) return;
       setMeta(data);
+      if (data.platform === 'spotify') setMode('mp3');
       setInspectState('success');
     } catch (caught) {
       if (caught?.name === 'AbortError') return;
@@ -670,7 +691,7 @@ export default function App() {
             <div className="hero__copy">
               <p className="eyebrow">
                 <span className="eyebrow__dot" />
-                YouTube + TikTok · one little tool
+                YouTube + TikTok + Spotify · one little tool
               </p>
               <h1 className="hero__title" id="hero-title">
                 <span className="hero__line">Save</span>
@@ -682,7 +703,7 @@ export default function App() {
                 </span>
               </h1>
               <p className="hero__lede">
-                Paste a YouTube or TikTok link, pick your format, and take it with you. TikTok clips arrive{' '}
+                Paste a YouTube, TikTok, or Spotify link, pick your format, and take it with you. TikTok clips arrive{' '}
                 <span className="lede__hl">without the watermark</span>.
               </p>
               <div className="hero__meta">
@@ -731,7 +752,7 @@ export default function App() {
                     One link in.
                     <span>Your files out.</span>
                   </h2>
-                  <p>Works with public YouTube videos and TikTok posts. No app, no account.</p>
+                  <p>Works with public YouTube videos, TikTok posts, and Spotify songs. No app, no account.</p>
                 </div>
                 <div className="side-note">
                   <StarMark className="side-note__star" />
@@ -773,7 +794,7 @@ export default function App() {
                           autoComplete="off"
                           autoCapitalize="off"
                           spellCheck="false"
-                          placeholder="https://youtube.com/watch?v=… or tiktok.com/…"
+                          placeholder="youtube.com/…, tiktok.com/… or open.spotify.com/track/…"
                           value={url}
                           onChange={handleUrlChange}
                           disabled={isLocked}
@@ -787,7 +808,7 @@ export default function App() {
 
                       <div className="link-row">
                         <p id="link-help" className="micro">
-                          YouTube videos, Shorts, and TikTok video links.
+                          YouTube videos, Shorts, TikTok videos, and Spotify song links.
                         </p>
                         <button className="load-btn" type="submit" disabled={isLocked}>
                           {inspectState === 'loading' ? (
@@ -822,7 +843,7 @@ export default function App() {
                       <>
                         <ul className="quick-specs">
                           <li>
-                            <span>01</span> MP3 at 320 kbps
+                            <span>01</span> MP3 from YouTube or Spotify
                           </li>
                           <li>
                             <span>02</span> 1080p or 1440p MP4
@@ -836,9 +857,12 @@ export default function App() {
                           <button type="button" onClick={() => useSample(SAMPLES.youtube)}>
                             {SAMPLES.youtube.label}
                           </button>
-                          <span>or</span>
                           <button type="button" onClick={() => useSample(SAMPLES.tiktok)}>
                             {SAMPLES.tiktok.label}
+                          </button>
+                          <span>or</span>
+                          <button type="button" onClick={() => useSample(SAMPLES.spotify)}>
+                            {SAMPLES.spotify.label}
                           </button>
                         </div>
                       </>
@@ -875,6 +899,7 @@ export default function App() {
                             <div className="media-card__chips">
                               {meta.bestQuality ? <span>Best available: {meta.bestQuality}</span> : null}
                               {meta.platform === 'tiktok' ? <span className="chip--clean">No watermark</span> : null}
+                              {meta.platform === 'spotify' ? <span>MP3 only · audio matched from YouTube</span> : null}
                             </div>
                           </div>
                         </article>
@@ -897,7 +922,7 @@ export default function App() {
                                     className={`mode-card ${active ? 'is-active' : ''}`}
                                     aria-pressed={active}
                                     onClick={() => chooseMode(id)}
-                                    disabled={isRunning}
+                                    disabled={isRunning || (meta.platform === 'spotify' && id === 'mp4')}
                                   >
                                     <span className="option-icon">
                                       <Icon size={21} />
@@ -905,7 +930,9 @@ export default function App() {
                                     <span className="option-copy">
                                       <strong>{title}</strong>
                                       <span className="option-sub">{subtitle}</span>
-                                      <span className="option-detail">{detail}</span>
+                                      <span className="option-detail">
+                                        {meta.platform === 'spotify' && id === 'mp4' ? 'Songs only come as MP3.' : detail}
+                                      </span>
                                     </span>
                                     <span className="option-mark" aria-hidden="true">
                                       <CheckIcon size={12} />
@@ -1074,14 +1101,14 @@ export default function App() {
                     <span className="steps__num">01</span>
                     <div>
                       <h3>Drop the link</h3>
-                      <p>Copy it from YouTube&apos;s Share button or TikTok&apos;s Share → Copy link. Short TikTok links work too.</p>
+                      <p>Copy it from YouTube&apos;s Share button, TikTok&apos;s Share → Copy link, or Spotify&apos;s Share → Copy Song Link. Short TikTok links work too.</p>
                     </div>
                   </li>
                   <li>
                     <span className="steps__num">02</span>
                     <div>
                       <h3>Pick your take</h3>
-                      <p>Sound only as MP3, or video with sound as MP4. Then choose 1080p or 1440p for video. We use the best clean format the link offers.</p>
+                      <p>Sound only as MP3, or video with sound as MP4. Then choose 1080p or 1440p for video. Spotify songs always come as MP3. We use the best clean format the link offers.</p>
                     </div>
                   </li>
                   <li>
@@ -1116,7 +1143,7 @@ export default function App() {
           </div>
           <div className="footer__bottom">
             <p>© 2026 sinxy&apos;s site</p>
-            <p>Only save videos you own or have permission to use. Public links only.</p>
+            <p>Only save things you own or have permission to use. Public links only.</p>
           </div>
         </div>
       </footer>

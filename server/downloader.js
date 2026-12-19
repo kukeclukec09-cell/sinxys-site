@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startWarpProxy, restartWarpProxy, warpProxyUrl, warpStatus } from './warp.js';
+import { SpotifyError, fetchSpotifyTrack, resolveShortLink } from './spotify.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOWNLOAD_ROOT = path.join(os.tmpdir(), 'sinxy-downloads');
@@ -20,6 +21,9 @@ const PROGRESS_PREFIX = 'SINXY_PROGRESS ';
 const VALID_FORMAT_ID = /^[A-Za-z0-9_.-]+$/;
 const YT_HOSTS = new Set(['youtube.com', 'youtu.be', 'music.youtube.com', 'youtube-nocookie.com']);
 const TIKTOK_SHORT_HOSTS = new Set(['vm.tiktok.com', 'vt.tiktok.com']);
+// A YouTube answer is "good enough" once it offers at least this much video
+// (short side, so vertical Shorts count too). Below it, other clients get a try.
+const GOOD_ENOUGH_SIDE = 1000;
 
 function resolveBinary(envName, localName, fallback) {
   const configured = process.env[envName];
@@ -31,6 +35,8 @@ function resolveBinary(envName, localName, fallback) {
 const YTDLP = resolveBinary('YTDLP_PATH', 'yt-dlp', 'yt-dlp');
 const FFMPEG = resolveBinary('FFMPEG_PATH', 'ffmpeg', 'ffmpeg');
 const FFMPEG_LOCATION = FFMPEG.includes(path.sep) ? FFMPEG : null;
+const FFPROBE =
+  process.env.FFPROBE_PATH || (FFMPEG.includes(path.sep) ? path.join(path.dirname(FFMPEG), 'ffprobe') : 'ffprobe');
 
 const COOKIE_STATUS = { configured: false, source: null, rows: 0, youtube: 0, signedIn: false, valid: false };
 const AUTH_COOKIE = /^(SID|HSID|SSID|APISID|SAPISID|LOGIN_INFO|__Secure-1PSID|__Secure-3PSID|__Secure-1PAPISID|__Secure-3PAPISID)$/;
@@ -166,6 +172,26 @@ export function normalizeUrl(raw) {
   const host = parsed.hostname.toLowerCase();
   const pathname = parsed.pathname;
 
+  if (host === 'open.spotify.com') {
+    const track = pathname.match(/^\/(?:intl-[a-z-]+\/)?(?:embed\/)?track\/([A-Za-z0-9]{22})\/?$/i);
+    if (track) {
+      return { platform: 'spotify', url: `https://open.spotify.com/track/${track[1]}`, id: track[1] };
+    }
+    throw new UserError(
+      'Paste a single Spotify song link.',
+      'Albums, playlists, and artist pages are not supported yet. Open the song and use Share → Copy link.',
+      400,
+      'not_single',
+    );
+  }
+  if (host === 'spotify.link') {
+    const code = pathname.replace(/^\/+|\/+$/g, '');
+    if (!/^[A-Za-z0-9]+$/.test(code)) {
+      throw new UserError('That Spotify link is incomplete.', 'Copy it again with Spotify\'s Share button.', 400, 'bad_url');
+    }
+    return { platform: 'spotify', url: `https://spotify.link/${code}`, id: null };
+  }
+
   const ytHost = host.replace(/^www\./, '');
   if (YT_HOSTS.has(ytHost)) {
     if (ytHost === 'youtu.be') {
@@ -210,7 +236,7 @@ export function normalizeUrl(raw) {
     throw new UserError('Paste a single TikTok video link.', 'Profile, hashtag, and search links do not point to one video. Use Share → Copy link on the video.', 400, 'not_single');
   }
 
-  throw new UserError('That link is not from YouTube or TikTok.', 'Paste a youtube.com, youtu.be, or tiktok.com video link.', 400, 'unsupported');
+  throw new UserError('That link is not from YouTube, TikTok, or Spotify.', 'Paste a youtube.com, youtu.be, tiktok.com, or open.spotify.com link.', 400, 'unsupported');
 }
 
 function youtubeTarget(id) {
@@ -330,6 +356,11 @@ function noteYtDlpError(clientSet, raw) {
       .join(' | ')
       .slice(0, 300) || String(raw || '').trim().slice(-300);
   recentYtDlpErrors.push({ client: clientSet || 'default', line, at: new Date().toISOString() });
+  while (recentYtDlpErrors.length > 8) recentYtDlpErrors.shift();
+}
+
+function noteYtDlpNote(clientSet, line) {
+  recentYtDlpErrors.push({ client: clientSet || 'default', line: String(line).slice(0, 300), at: new Date().toISOString() });
   while (recentYtDlpErrors.length > 8) recentYtDlpErrors.shift();
 }
 
@@ -480,6 +511,9 @@ async function fetchInfo(target) {
   for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
     const candidates = target.platform === 'youtube' ? ytArgOrder(ytClientByUrl.get(target.url)) : [null];
     let lastError = null;
+    // YouTube often answers "fine" but only lists a 360p file on some clients.
+    // We remember the best answer and keep trying the other clients.
+    let bestSoFar = null;
 
     for (const ytArg of candidates) {
       let result;
@@ -536,8 +570,22 @@ async function fetchInfo(target) {
         throw new UserError('Live streams cannot be saved.', 'Try again once the stream has ended.', 422, 'live');
       }
 
-      if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
+      if (target.platform === 'youtube') {
+        const side = bestVideoSide(info);
+        if (side < GOOD_ENOUGH_SIDE) {
+          noteYtDlpNote(ytArg, `Only offered up to ${side || 'no'}p; trying the next client set.`);
+          if (!bestSoFar || side > bestSoFar.side) bestSoFar = { info, ytArg, side };
+          continue;
+        }
+        ytClientByUrl.set(target.url, ytArg);
+      }
       return info;
+    }
+
+    if (bestSoFar) {
+      // No client offered full HD, so this link may truly top out lower.
+      ytClientByUrl.set(target.url, bestSoFar.ytArg);
+      return bestSoFar.info;
     }
 
     if (proxyTry === 0 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
@@ -568,6 +616,11 @@ function getShortSide(format) {
   const { width, height } = getDims(format);
   if (width && height) return Math.min(width, height);
   return height || width || 0;
+}
+
+function bestVideoSide(info) {
+  const formats = Array.isArray(info.formats) ? info.formats : [];
+  return Math.max(0, ...formats.filter((format) => format && format.vcodec && format.vcodec !== 'none').map(getShortSide));
 }
 
 function qualityLabel(side) {
@@ -641,8 +694,209 @@ async function infoFor(target) {
 
 export async function inspectLink(rawUrl) {
   const target = normalizeUrl(rawUrl);
+  if (target.platform === 'spotify') {
+    const track = await spotifyTrackFor(target);
+    return {
+      platform: 'spotify',
+      url: `https://open.spotify.com/track/${track.id}`,
+      title: track.title,
+      uploader: track.artist,
+      duration: track.duration,
+      thumbnail: track.cover,
+      bestQuality: null,
+    };
+  }
   const info = await infoFor(target);
   return sanitizeInfo(info, target);
+}
+
+/* ------------------------------------------------------------------ */
+/* Spotify                                                             */
+/* ------------------------------------------------------------------ */
+// Spotify audio is DRM-protected and is never downloaded from Spotify. We read
+// the song's public details, find the same song on YouTube, and save that audio.
+
+const spotifyTrackCache = new Map();
+const spotifyMatchCache = new Map();
+
+async function spotifyTrackFor(target) {
+  try {
+    const id = target.id || (await resolveShortLink(target.url));
+    const cached = spotifyTrackCache.get(id);
+    if (cached && cached.expires > Date.now()) return cached.track;
+    const track = await fetchSpotifyTrack(id);
+    spotifyTrackCache.set(id, { expires: Date.now() + INFO_TTL_MS, track });
+    if (spotifyTrackCache.size > 80) {
+      for (const [key, value] of spotifyTrackCache) {
+        if (value.expires <= Date.now()) spotifyTrackCache.delete(key);
+      }
+    }
+    return track;
+  } catch (error) {
+    if (error instanceof SpotifyError) throw new UserError(error.message, error.detail, error.status, error.code);
+    throw error;
+  }
+}
+
+function normText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function coreTitle(title) {
+  return normText(
+    String(title || '')
+      .replace(/\(.*?\)|\[.*?\]/g, ' ')
+      .replace(/\s-\s.*$/, ' ')
+      .replace(/\b(feat|ft)\.?\s.*$/i, ' '),
+  );
+}
+
+const UNWANTED_WORDS = /\b(live|cover|remix|reaction|karaoke|instrumental|slowed|sped up|speed up|nightcore|8d|reverb|tutorial|lesson|piano version|acoustic version|mashup)\b/g;
+
+export function scoreCandidate(track, entry) {
+  const entryTitle = normText(entry.title);
+  const channel = normText(entry.channel || entry.uploader);
+  const wantedTitle = coreTitle(track.title);
+  const artists = track.artists.map(normText).filter(Boolean);
+  let score = 0;
+
+  if (track.duration && Number(entry.duration) > 0) {
+    const diff = Math.abs(Number(entry.duration) - track.duration);
+    if (diff <= 2) score += 50;
+    else if (diff <= 5) score += 35;
+    else if (diff <= 10) score += 15;
+    else if (diff > 20) score -= 40;
+  }
+
+  if (/ topic$/.test(channel)) score += 30;
+  if (artists.some((name) => channel.includes(name))) score += 15;
+  if (wantedTitle && entryTitle.includes(wantedTitle)) score += 15;
+  if (artists.some((name) => entryTitle.includes(name))) score += 5;
+
+  const spotifyWords = new Set((normText(track.title).match(UNWANTED_WORDS) || []));
+  const found = entryTitle.match(UNWANTED_WORDS) || [];
+  const extra = found.filter((word) => !spotifyWords.has(word));
+  score -= Math.min(extra.length, 2) * 25;
+
+  return score;
+}
+
+export function pickBestMatch(track, entries) {
+  let best = null;
+  for (const entry of entries) {
+    if (!entry || typeof entry.id !== 'string' || !/^[A-Za-z0-9_-]{6,20}$/.test(entry.id)) continue;
+    if (entry.live_status === 'is_live' || entry.live_status === 'is_upcoming') continue;
+    const score = scoreCandidate(track, entry);
+    if (!best || score > best.score) best = { entry, score };
+  }
+  return best;
+}
+
+async function findOnYouTube(track) {
+  const cached = spotifyMatchCache.get(track.id);
+  if (cached && cached.expires > Date.now()) return cached.match;
+
+  const query = `${track.artists.slice(0, 2).join(' ')} ${track.title} audio`;
+  let proxy = await proxyFor('youtube');
+  let entries = null;
+
+  for (let attempt = 0; attempt < 2 && !entries; attempt += 1) {
+    const args = baseArgs('youtube', null, proxy).filter((arg) => arg !== '--no-playlist');
+    const result = await runTool(YTDLP, [...args, '--flat-playlist', '--skip-download', '--dump-single-json', `ytsearch8:${query}`], {
+      timeoutMs: PROBE_TIMEOUT_MS,
+    });
+    if (result.timedOut) {
+      throw new UserError('Looking for that song took too long.', 'Try again in a moment.', 504, 'timeout');
+    }
+    if (result.code !== 0) {
+      const raw = result.stderr || result.stdout;
+      const error = parseYtDlpError(raw, 'youtube');
+      noteYtDlpError(null, raw);
+      if (attempt === 0 && error.code === 'bot_check' && proxy === warpProxyUrl()) {
+        const fresh = await restartWarpProxy();
+        proxy = fresh ? warpProxyUrl() : null;
+        continue;
+      }
+      throw error;
+    }
+    try {
+      const parsed = JSON.parse(result.stdout.trim());
+      entries = Array.isArray(parsed.entries) ? parsed.entries : [];
+    } catch {
+      throw new UserError('We could not read the search results.', 'Try again in a moment.', 502, 'bad_metadata');
+    }
+  }
+
+  const best = pickBestMatch(track, entries || []);
+  if (!best || best.score < 15) {
+    throw new UserError(
+      'We could not find a clean copy of that song.',
+      'Spotify has it, but no good audio match turned up. Try another song.',
+      404,
+      'no_match',
+    );
+  }
+
+  const match = { target: youtubeTarget(best.entry.id), title: best.entry.title || null, score: best.score };
+  spotifyMatchCache.set(track.id, { expires: Date.now() + INFO_TTL_MS, match });
+  return match;
+}
+
+async function fetchCover(url, dir) {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || !/(^|\.)scdn\.co$/i.test(parsed.hostname)) return null;
+    const response = await fetch(parsed, { signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) return null;
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (!bytes.length || bytes.length > 5 * 1024 * 1024) return null;
+    const file = path.join(dir, 'cover.jpg');
+    await fsp.writeFile(file, bytes);
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+// Writes the Spotify title, artist, and cover into the MP3. Never fails the job.
+async function tagSpotifyMp3(job, mp3Path, dir, track) {
+  try {
+    job.status = 'processing';
+    job.stage = 'Adding the cover and tags';
+    job.progress = Math.max(job.progress, 95);
+    const cover = await fetchCover(track.cover, dir);
+    const tagged = path.join(dir, 'tagged.mp3');
+    const args = ['-i', mp3Path];
+    if (cover) args.push('-i', cover);
+    args.push('-map', '0:a');
+    if (cover) {
+      args.push('-map', '1:v', '-c:v', 'copy', '-metadata:s:v', 'title=Album cover', '-metadata:s:v', 'comment=Cover (front)');
+    }
+    args.push(
+      '-c:a',
+      'copy',
+      '-map_metadata',
+      '-1',
+      '-id3v2_version',
+      '3',
+      '-metadata',
+      `title=${cleanMeta(track.title)}`,
+      '-metadata',
+      `artist=${cleanMeta(track.artist)}`,
+      ...(track.album ? ['-metadata', `album=${cleanMeta(track.album)}`] : []),
+      tagged,
+    );
+    await runFfmpeg(args, 120_000);
+    await fsp.rename(tagged, mp3Path);
+  } catch (error) {
+    console.warn(`[sinxy] Could not tag the Spotify MP3: ${error.message}`);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -808,7 +1062,9 @@ let activeJobs = 0;
 
 export function createJob({ url, mode, quality }) {
   const target = normalizeUrl(url);
-  if (!['mp3', 'mp4'].includes(mode)) {
+  // Spotify songs only come as MP3.
+  const finalMode = target.platform === 'spotify' ? 'mp3' : mode;
+  if (!['mp3', 'mp4'].includes(finalMode)) {
     throw new UserError('Pick MP3 or MP4.', null, 400, 'bad_mode');
   }
   const wantedQuality = quality === '1440' ? '1440' : '1080';
@@ -821,7 +1077,7 @@ export function createJob({ url, mode, quality }) {
     id: crypto.randomUUID(),
     url: target.url,
     platform: target.platform,
-    mode,
+    mode: finalMode,
     quality: wantedQuality,
     status: 'queued',
     progress: 0,
@@ -984,16 +1240,29 @@ async function executeJob(job) {
   job.stage = 'Reading the link';
   job.progress = 2;
 
-  const target = normalizeUrl(job.url);
-  const info = await infoFor(target);
-  job.title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled clip';
-  const uploader = [info.uploader, info.channel, info.creator].find((value) => typeof value === 'string' && value.trim());
-  job.uploader = uploader ? uploader.trim() : null;
+  let target = normalizeUrl(job.url);
+  let info = null;
+  let spotifyTrack = null;
+
+  if (target.platform === 'spotify') {
+    spotifyTrack = await spotifyTrackFor(target);
+    job.title = spotifyTrack.title;
+    job.uploader = spotifyTrack.artist;
+    job.stage = 'Finding the song';
+    job.progress = 3;
+    // From here on the work is done on the matching YouTube audio.
+    target = (await findOnYouTube(spotifyTrack)).target;
+  } else {
+    info = await infoFor(target);
+    job.title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled clip';
+    const uploader = [info.uploader, info.channel, info.creator].find((value) => typeof value === 'string' && value.trim());
+    job.uploader = uploader ? uploader.trim() : null;
+  }
 
   const dir = path.join(DOWNLOAD_ROOT, job.id);
   await fsp.mkdir(dir, { recursive: true });
   job._dir = dir;
-  const base = cleanFileBase(job.title);
+  const base = cleanFileBase(spotifyTrack ? `${spotifyTrack.artist} - ${spotifyTrack.title}` : job.title);
 
   if (job.mode === 'mp3') {
     job.status = 'downloading';
@@ -1007,8 +1276,9 @@ async function executeJob(job) {
       if (path.extname(found).toLowerCase() === '.mp3') await fsp.rename(found, mp3Path);
       else await convertToMp3(found, mp3Path, job.title, job.uploader || '', job);
     }
+    if (spotifyTrack) await tagSpotifyMp3(job, mp3Path, dir, spotifyTrack);
     await addFile(job, 'audio', mp3Path, `${base}.mp3`);
-    job.actualQuality = 'MP3 · 320 kbps';
+    job.actualQuality = spotifyTrack ? 'MP3 · matched from YouTube' : 'MP3 · 320 kbps';
     job.qualityNote = null;
     return;
   }
@@ -1017,13 +1287,7 @@ async function executeJob(job) {
   job.plan = plan;
   job.actualQuality = plan.label;
 
-  const requestedLabel = `${job.quality}p`;
-  if (plan.label !== requestedLabel) {
-    job.qualityNote =
-      plan.shortSide < Number(job.quality)
-        ? `${requestedLabel} was not offered for this link. You got the best it had: ${plan.label}.`
-        : `${requestedLabel} was not offered for this link. This file came at ${plan.label}.`;
-  }
+  job.qualityNote = qualityNoteFor(job.quality, plan.label, plan.shortSide);
 
   job.status = 'downloading';
   job.stage = 'Pulling the video';
@@ -1036,10 +1300,14 @@ async function executeJob(job) {
     // The format list can change between lookup and download. Pick again live.
     console.warn('[sinxy] Planned YouTube format was not offered at download time; picking again.');
     const limit = job.quality === '1440' ? 1440 : 1080;
+    // Sort by the short side so vertical Shorts count too. This takes the
+    // biggest picture up to the limit and only falls back to a tiny combined
+    // file (like 360p) when the link offers nothing else.
     const fallback = {
       ...plan,
       kind: 'merge',
-      selector: `bv*[height<=${limit}]+ba/bv*[height<=${limit}]+ba/b[height<=${limit}]/bv*+ba`,
+      selector: 'bv*+ba/b',
+      sort: `res:${limit},fps,vcodec:h264`,
       expectedFiles: 2,
     };
     job.plan = fallback;
@@ -1052,7 +1320,42 @@ async function executeJob(job) {
     else await remuxToMp4(found, mp4Path, job);
   }
 
-  await addFile(job, 'video', mp4Path, `${base} (${plan.label}).mp4`);
+  // For YouTube, report what the file really is instead of what was planned.
+  let finalLabel = plan.label;
+  if (target.platform === 'youtube') {
+    const side = await probeShortSide(mp4Path);
+    if (side) {
+      finalLabel = qualityLabel(side) || plan.label;
+      job.actualQuality = finalLabel;
+      job.qualityNote = qualityNoteFor(job.quality, finalLabel, side);
+    }
+  }
+
+  await addFile(job, 'video', mp4Path, `${base} (${finalLabel}).mp4`);
+}
+
+function qualityNoteFor(quality, label, shortSide) {
+  const requestedLabel = `${quality}p`;
+  if (!label || label === requestedLabel) return null;
+  return shortSide < Number(quality)
+    ? `${requestedLabel} was not offered for this link. You got the best it had: ${label}.`
+    : `${requestedLabel} was not offered for this link. This file came at ${label}.`;
+}
+
+async function probeShortSide(file) {
+  try {
+    const result = await runTool(
+      FFPROBE,
+      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', file],
+      { timeoutMs: 20_000 },
+    );
+    if (result.code !== 0) return null;
+    const [width, height] = result.stdout.trim().split(/\r?\n/)[0].split(',').map(Number);
+    const side = Math.min(width, height);
+    return Number.isFinite(side) && side > 0 ? side : null;
+  } catch {
+    return null;
+  }
 }
 
 function downloadArgs(job, target, dir, extra) {
@@ -1091,6 +1394,7 @@ async function downloadVideo(job, target, dir, plan) {
     'mp4',
     '-f',
     plan.selector,
+    ...(plan.sort ? ['-S', plan.sort] : []),
   ]);
   const proxy = await proxyFor(target.platform);
   await runDownload(job, target, build, plan.expectedFiles, proxy);
