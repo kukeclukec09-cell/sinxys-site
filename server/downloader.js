@@ -1029,7 +1029,22 @@ async function executeJob(job) {
   job.stage = 'Pulling the video';
   job.progress = 4;
 
-  await downloadVideo(job, target, dir, plan);
+  try {
+    await downloadVideo(job, target, dir, plan);
+  } catch (error) {
+    if (target.platform !== 'youtube' || error.code !== 'no_formats') throw error;
+    // The format list can change between lookup and download. Pick again live.
+    console.warn('[sinxy] Planned YouTube format was not offered at download time; picking again.');
+    const limit = job.quality === '1440' ? 1440 : 1080;
+    const fallback = {
+      ...plan,
+      kind: 'merge',
+      selector: `bv*[height<=${limit}]+ba/bv*[height<=${limit}]+ba/b[height<=${limit}]/bv*+ba`,
+      expectedFiles: 2,
+    };
+    job.plan = fallback;
+    await downloadVideo(job, target, dir, fallback);
+  }
   const found = await resolveOutput(dir, 'mp4');
   const mp4Path = path.join(dir, 'video.mp4');
   if (found !== mp4Path) {
