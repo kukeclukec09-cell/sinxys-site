@@ -29,8 +29,8 @@ const MODES = [
   {
     id: 'both',
     title: 'Both',
-    subtitle: 'MP3 + MP4',
-    detail: 'Two files in one tidy ZIP.',
+    subtitle: 'MP4 + MP3',
+    detail: 'Video with sound, plus an MP3.',
     Icon: BothIcon,
   },
 ];
@@ -40,7 +40,7 @@ const TICKER_ITEMS = [
   'MP3 · 320 kbps',
   'MP4 · 1080p',
   'MP4 · 1440p',
-  'MP3 + MP4 in one ZIP',
+  'MP3 + MP4, two files',
   'TikTok · no watermark',
   'YouTube · Shorts too',
 ];
@@ -137,15 +137,6 @@ function BothIcon(props) {
       <rect x="7" y="7" width="13" height="12" rx="2.5" />
       <path d="M4 15V6.5A2.5 2.5 0 0 1 6.5 4H15" />
       <path d="m11.5 11 4 2.5-4 2.5v-5Z" fill="currentColor" stroke="none" />
-    </Stroke>
-  );
-}
-
-function ArchiveIcon(props) {
-  return (
-    <Stroke {...props}>
-      <path d="M4 8h16v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8Z" />
-      <path d="M3 4h18v4H3zM10 12h4" />
     </Stroke>
   );
 }
@@ -1050,10 +1041,10 @@ export default function App() {
                             </div>
                             <p className="result__sub">
                               {job.mode === 'both'
-                                ? 'Your MP4 and MP3 are ready. Take the ZIP, or grab one on its own.'
+                                ? 'Your MP4 with sound and your MP3 are ready.'
                                 : job.mode === 'mp3'
                                   ? 'Your MP3 is mixed and ready.'
-                                  : 'Your MP4 is ready.'}
+                                  : 'Your MP4 with sound is ready.'}
                             </p>
                             {job.qualityNote ? (
                               <p className="result__note">
@@ -1062,77 +1053,51 @@ export default function App() {
                               </p>
                             ) : null}
 
-                            {job.mode === 'both' ? (
-                              <>
-                                {job.files
-                                  .filter((file) => file.kind === 'zip')
-                                  .map((file) => (
-                                    <a
-                                      className="save-primary"
-                                      key={file.kind}
-                                      href={`/api/jobs/${job.id}/file/zip`}
-                                      download
-                                    >
-                                      <ArchiveIcon size={22} />
-                                      <span className="save-copy">
-                                        <strong>Save both (.zip)</strong>
-                                        <small>
-                                          {file.filename} · {formatBytes(file.size)}
-                                        </small>
-                                      </span>
-                                      <ArrowIcon className="save-arrow" size={20} />
-                                    </a>
-                                  ))}
-                                <div className="save-secondary-row">
+                            {(() => {
+                              const kindForMode = job.mode === 'mp4' ? 'video' : job.mode === 'mp3' ? 'audio' : null;
+                              const primaryKinds = job.mode === 'both' ? ['video'] : [kindForMode];
+                              const secondaryKinds = job.mode === 'both' ? ['audio'] : [];
+                              return (
+                                <>
                                   {job.files
-                                    .filter((file) => file.kind === 'video')
+                                    .filter((file) => primaryKinds.includes(file.kind))
                                     .map((file) => (
                                       <a
-                                        className="save-secondary"
+                                        className="save-primary"
                                         key={file.kind}
-                                        href={`/api/jobs/${job.id}/file/video`}
+                                        href={`/api/jobs/${job.id}/file/${file.kind}`}
                                         download
                                       >
-                                        <VideoIcon size={17} />
-                                        MP4 only <span>{formatBytes(file.size)}</span>
+                                        {file.kind === 'video' ? <VideoIcon size={22} /> : <AudioIcon size={22} />}
+                                        <span className="save-copy">
+                                          <strong>Save {file.label}</strong>
+                                          <small>
+                                            {file.filename} · {formatBytes(file.size)}
+                                          </small>
+                                        </span>
+                                        <ArrowIcon className="save-arrow" size={20} />
                                       </a>
                                     ))}
-                                  {job.files
-                                    .filter((file) => file.kind === 'audio')
-                                    .map((file) => (
-                                      <a
-                                        className="save-secondary"
-                                        key={file.kind}
-                                        href={`/api/jobs/${job.id}/file/audio`}
-                                        download
-                                      >
-                                        <AudioIcon size={17} />
-                                        MP3 only <span>{formatBytes(file.size)}</span>
-                                      </a>
-                                    ))}
-                                </div>
-                              </>
-                            ) : (
-                              job.files
-                                .filter((file) => file.kind === job.mode)
-                                .map((file) => (
-                                  <a
-                                    className="save-primary"
-                                    key={file.kind}
-                                    href={`/api/jobs/${job.id}/file/${file.kind}`}
-                                    download
-                                  >
-                                    {file.kind === 'video' ? <VideoIcon size={22} /> : <AudioIcon size={22} />}
-                                    <span className="save-copy">
-                                      <strong>Save {file.label}</strong>
-                                      <small>
-                                        {file.filename} · {formatBytes(file.size)}
-                                      </small>
-                                    </span>
-                                    <ArrowIcon className="save-arrow" size={20} />
-                                  </a>
-                                ))
-                            )}
+                                  {secondaryKinds.length ? (
+                                    <div className="save-secondary-row">
+                                      {job.files
+                                        .filter((file) => secondaryKinds.includes(file.kind))
+                                        .map((file) => (
+                                          <a
+                                            className="save-secondary"
+                                            key={file.kind}
+                                            href={`/api/jobs/${job.id}/file/${file.kind}`}
+                                            download
+                                          >
+                                            <AudioIcon size={17} />
+                                            Save MP3 only <span>{formatBytes(file.size)}</span>
+                                          </a>
+                                        ))}
+                                    </div>
+                                  ) : null}
+                                </>
+                              );
+                            })()}
                           </div>
                         ) : null}
                       </>

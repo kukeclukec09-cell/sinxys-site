@@ -10,7 +10,6 @@ import {
   createJob,
   getJob,
   getDownload,
-  createZip,
 } from './downloader.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -71,27 +70,9 @@ app.get('/api/jobs/:id/file/:kind', (req, res, next) => {
     const download = getDownload(req.params.id, req.params.kind);
     res.setHeader('Cache-Control', 'private, no-store');
 
-    if (download.type === 'file') {
-      res.download(download.path, download.filename, (error) => {
-        if (error && !res.headersSent) next(error);
-      });
-      return;
-    }
-
-    res.attachment(download.filename);
-    res.type('application/zip');
-
-    const archive = createZip(download);
-    archive.on('warning', (error) => {
-      console.warn('[sinxy] zip warning:', error.message);
+    res.download(download.path, download.filename, (error) => {
+      if (error && !res.headersSent) next(error);
     });
-    archive.on('error', (error) => {
-      console.error('[sinxy] zip error:', error);
-      if (!res.headersSent) next(error);
-      else res.destroy(error);
-    });
-    archive.pipe(res);
-    archive.finalize();
   } catch (error) {
     next(error);
   }

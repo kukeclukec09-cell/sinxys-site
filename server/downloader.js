@@ -6,7 +6,6 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ZipArchive } from 'archiver';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOWNLOAD_ROOT = path.join(os.tmpdir(), 'sinxy-downloads');
@@ -258,7 +257,11 @@ function runTool(command, args, { timeoutMs, onLine } = {}) {
 
 function baseArgs(platform) {
   const args = ['--no-playlist', '--no-warnings', '--color', 'no_color'];
-  if (platform === 'youtube') args.push('--js-runtimes', `node:${process.execPath}`);
+  if (platform === 'youtube') {
+    args.push('--js-runtimes', `node:${process.execPath}`);
+    // Without this, YouTube can answer with only the 360p file.
+    args.push('--extractor-args', 'youtube:player_client=tv,web_safari,web');
+  }
   if (HAS_COOKIES) args.push('--cookies', COOKIES);
   if (PROXY) args.push('--proxy', PROXY);
   return args;
@@ -693,7 +696,6 @@ export function createJob({ url, mode, quality }) {
     error: null,
     actualQuality: null,
     qualityNote: null,
-    zipName: null,
     plan: null,
     _dir: null,
   };
@@ -712,15 +714,6 @@ export function publicJob(job) {
     filename: file.filename,
     size: file.size,
   }));
-
-  if (job.status === 'done' && job.mode === 'both' && job.files.length === 2) {
-    files.unshift({
-      kind: 'zip',
-      label: 'ZIP',
-      filename: job.zipName,
-      size: job.files.reduce((sum, file) => sum + file.size, 0),
-    });
-  }
 
   return {
     id: job.id,
@@ -760,30 +753,11 @@ export function getDownload(id, kind) {
     throw new UserError('That file is still being made.', 'Wait for the progress bar to finish, then try again.', 409, 'not_ready');
   }
 
-  if (kind === 'zip') {
-    if (job.mode !== 'both' || job.files.length !== 2) {
-      throw new UserError('There is no ZIP for this download.', null, 404, 'no_zip');
-    }
-    return {
-      type: 'zip',
-      filename: job.zipName,
-      files: job.files.map((file) => ({ path: file.path, name: file.filename })),
-    };
-  }
-
   const file = job.files.find((item) => item.kind === kind);
   if (!file) {
     throw new UserError('That file is not part of this download.', null, 404, 'no_file');
   }
   return { type: 'file', filename: file.filename, path: file.path };
-}
-
-export function createZip(download) {
-  const archive = new ZipArchive({ zlib: { level: 6 } });
-  for (const file of download.files) {
-    archive.file(file.path, { name: file.name });
-  }
-  return archive;
 }
 
 function pump() {
@@ -934,7 +908,6 @@ async function executeJob(job) {
     job.progress = Math.max(job.progress, 92);
     await convertToMp3(mp4Path, mp3Path, job.title, job.uploader || '', job);
     await addFile(job, 'audio', mp3Path, `${base}.mp3`);
-    job.zipName = `${base} (${plan.label}) - MP3 + MP4.zip`;
   }
 }
 
