@@ -11,7 +11,7 @@ import { ZipArchive } from 'archiver';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOWNLOAD_ROOT = path.join(os.tmpdir(), 'sinxy-downloads');
 const PROBE_TIMEOUT_MS = 90_000;
-const DOWNLOAD_TIMEOUT_MS = Math.max(60_000, Number(process.env.DOWNLOAD_TIMEOUT_SECONDS || 900) * 1000);
+const DOWNLOAD_TIMEOUT_MS = Math.max(60_000, Number(process.env.DOWNLOAD_TIMEOUT_SECONDS || 1800) * 1000);
 const JOB_TTL_MS = Math.max(60_000, Number(process.env.JOB_TTL_MINUTES || 30) * 60_000);
 const MAX_ACTIVE = Math.max(1, Number(process.env.MAX_ACTIVE_JOBS || 2));
 const MAX_WAITING = 30;
@@ -32,7 +32,33 @@ const YTDLP = resolveBinary('YTDLP_PATH', 'yt-dlp', 'yt-dlp');
 const FFMPEG = resolveBinary('FFMPEG_PATH', 'ffmpeg', 'ffmpeg');
 const FFMPEG_LOCATION = FFMPEG.includes(path.sep) ? FFMPEG : null;
 
-const COOKIES = process.env.YTDLP_COOKIES ? path.resolve(ROOT, process.env.YTDLP_COOKIES) : null;
+function resolveCookies() {
+  const raw = String(process.env.YTDLP_COOKIES_CONTENT || '').trim();
+  const encoded = String(process.env.YTDLP_COOKIES_B64 || '').trim();
+  let text = raw;
+  if (!text && encoded) {
+    try {
+      text = Buffer.from(encoded, 'base64').toString('utf8').trim();
+    } catch {
+      console.warn('[sinxy] YTDLP_COOKIES_B64 is not valid base64.');
+      return null;
+    }
+  }
+  if (text) {
+    if (!text.includes('\n') && text.includes('\\n')) text = text.replace(/\\n/g, '\n');
+    if (!/^#\s*Netscape/i.test(text) && /\t/.test(text)) text = `# Netscape HTTP Cookie File\n${text}`;
+    const file = path.join(os.tmpdir(), `sinxy-cookies-${process.pid}.txt`);
+    try {
+      fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`, { mode: 0o600 });
+      return file;
+    } catch (error) {
+      console.warn(`[sinxy] Could not write cookies from env: ${error.message}`);
+    }
+  }
+  return process.env.YTDLP_COOKIES ? path.resolve(ROOT, process.env.YTDLP_COOKIES) : null;
+}
+
+const COOKIES = resolveCookies();
 const PROXY = process.env.YTDLP_PROXY || null;
 const HAS_COOKIES = Boolean(COOKIES && fs.existsSync(COOKIES));
 if (COOKIES && !HAS_COOKIES) {
@@ -252,10 +278,10 @@ function parseYtDlpError(raw, platform = null) {
       .find((line) => /^error:/i.test(line)) || text.trim().split('\n').pop() || '';
   const detail = firstLine.replace(/^error:\s*/i, '').replace(/\s+/g, ' ').slice(0, 240) || null;
 
-  if (/sign in to confirm|not a bot|cookies|bot check|login required|please sign in|registered users/.test(lower)) {
+  if (/sign in to confirm|not a bot|cookies|bot check|login required|please sign in|registered users|failed to extract any player response/.test(lower)) {
     return new UserError(
       'YouTube is blocking this server right now.',
-      'Try again in a few minutes. If you run this site yourself, add a YouTube cookies file (YTDLP_COOKIES in .env, see .env.example).',
+      'YouTube asks this server to prove it is not a robot. If you run this site yourself, add YouTube cookies (YTDLP_COOKIES_CONTENT in the server settings, see .env.example).',
       502,
       'bot_check',
     );
