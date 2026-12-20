@@ -512,7 +512,7 @@ function parseYtDlpError(raw, platform = null) {
 /* Media info                                                          */
 /* ------------------------------------------------------------------ */
 
-async function fetchInfo(target) {
+async function fetchInfo(target, { needVideo = true } = {}) {
   let proxy = await proxyFor(target.platform);
 
   for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
@@ -579,13 +579,14 @@ async function fetchInfo(target) {
 
       if (target.platform === 'youtube') {
         const side = bestVideoSide(info);
-        if (side < GOOD_ENOUGH_SIDE) {
+        // Audio-only work does not care about video quality, so take the first answer.
+        if (needVideo && side < GOOD_ENOUGH_SIDE) {
           noteYtDlpNote(ytArg, `Only offered up to ${side || 'no'}p; trying the next client set.`);
           if (!bestSoFar || side > bestSoFar.side) bestSoFar = { info, ytArg, side };
           continue;
         }
         ytClientByUrl.set(target.url, ytArg);
-        preferredYtClient = ytArg;
+        if (side >= GOOD_ENOUGH_SIDE) preferredYtClient = ytArg;
       }
       return info;
     }
@@ -685,25 +686,79 @@ export function sanitizeInfo(info, target) {
 
 const infoCache = new Map();
 
-async function infoFor(target) {
+const inflightInfo = new Map();
+
+// needVideo=false is the quick version for audio-only work: one lookup, no
+// hunting for a client that offers full HD. Lookups already running are shared,
+// so a lookup started when the link was pasted is reused by the download.
+async function infoFor(target, { needVideo = true } = {}) {
+  const wantFull = needVideo || target.platform !== 'youtube';
   const cached = infoCache.get(target.url);
-  if (cached && cached.expires > Date.now()) return cached.info;
+  if (cached && cached.expires > Date.now() && (cached.complete || !wantFull)) return cached.info;
 
-  const info = await fetchInfo(target);
-  infoCache.set(target.url, { expires: Date.now() + INFO_TTL_MS, info });
+  const key = `${target.url}|${wantFull ? 'full' : 'quick'}`;
+  if (inflightInfo.has(key)) return inflightInfo.get(key);
+  if (!wantFull && inflightInfo.has(`${target.url}|full`)) return inflightInfo.get(`${target.url}|full`);
 
-  if (infoCache.size > 80) {
-    for (const [key, value] of infoCache) {
-      if (value.expires <= Date.now()) infoCache.delete(key);
+  const promise = (async () => {
+    const info = await fetchInfo(target, { needVideo: wantFull });
+    infoCache.set(target.url, { expires: Date.now() + INFO_TTL_MS, info, complete: wantFull });
+    if (infoCache.size > 80) {
+      for (const [cacheKey, value] of infoCache) {
+        if (value.expires <= Date.now()) infoCache.delete(cacheKey);
+      }
     }
+    return info;
+  })().finally(() => inflightInfo.delete(key));
+
+  inflightInfo.set(key, promise);
+  return promise;
+}
+
+// Starts a lookup in the background while the person is still choosing options.
+// Skipped when the server is busy so it never slows a running download.
+function prefetchInfo(target, options) {
+  if (activeJobs >= MAX_ACTIVE) return;
+  infoFor(target, options).catch(() => {});
+}
+
+/* ---- Instant YouTube preview (no yt-dlp) ---- */
+const quickMetaCache = new Map();
+
+async function youtubeQuickMeta(target) {
+  const cached = quickMetaCache.get(target.url);
+  if (cached && cached.expires > Date.now()) return cached.meta;
+  try {
+    const response = await fetch(
+      `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(target.url)}`,
+      { signal: AbortSignal.timeout(6000), headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36' } },
+    );
+    if (!response.ok) return null;
+    const data = await response.json();
+    const title = typeof data.title === 'string' ? data.title.trim() : '';
+    if (!title) return null;
+    const meta = {
+      title: title.slice(0, 300),
+      uploader: typeof data.author_name === 'string' && data.author_name.trim() ? data.author_name.trim().slice(0, 120) : 'Unknown creator',
+      thumbnail: `https://i.ytimg.com/vi/${target.id}/hqdefault.jpg`,
+    };
+    quickMetaCache.set(target.url, { expires: Date.now() + INFO_TTL_MS, meta });
+    if (quickMetaCache.size > 200) {
+      for (const [key, value] of quickMetaCache) {
+        if (value.expires <= Date.now()) quickMetaCache.delete(key);
+      }
+    }
+    return meta;
+  } catch {
+    return null;
   }
-  return info;
 }
 
 export async function inspectLink(rawUrl) {
   const target = normalizeUrl(rawUrl);
   if (target.platform === 'spotify') {
     const track = await spotifyTrackFor(target);
+    prefetchSpotify(track);
     return {
       platform: 'spotify',
       url: `https://open.spotify.com/track/${track.id}`,
@@ -713,6 +768,23 @@ export async function inspectLink(rawUrl) {
       thumbnail: track.cover,
       bestQuality: null,
     };
+  }
+  if (target.platform === 'youtube') {
+    // Instant answer from YouTube's public preview. The slow full lookup then
+    // runs in the background while the person picks MP3 / MP4.
+    const quick = await youtubeQuickMeta(target);
+    if (quick) {
+      prefetchInfo(target, { needVideo: true });
+      return {
+        platform: 'youtube',
+        url: target.url,
+        title: quick.title,
+        uploader: quick.uploader,
+        duration: null,
+        thumbnail: quick.thumbnail,
+        bestQuality: null,
+      };
+    }
   }
   const info = await infoFor(target);
   return sanitizeInfo(info, target);
@@ -805,9 +877,26 @@ export function pickBestMatch(track, entries) {
   return best;
 }
 
-async function findOnYouTube(track) {
+const spotifyMatchInflight = new Map();
+
+function findOnYouTube(track) {
   const cached = spotifyMatchCache.get(track.id);
-  if (cached && cached.expires > Date.now()) return cached.match;
+  if (cached && cached.expires > Date.now()) return Promise.resolve(cached.match);
+  if (spotifyMatchInflight.has(track.id)) return spotifyMatchInflight.get(track.id);
+  const promise = findOnYouTubeNow(track).finally(() => spotifyMatchInflight.delete(track.id));
+  spotifyMatchInflight.set(track.id, promise);
+  return promise;
+}
+
+// Finds the song and looks it up while the person is still on the page.
+function prefetchSpotify(track) {
+  if (activeJobs >= MAX_ACTIVE) return;
+  findOnYouTube(track)
+    .then((match) => infoFor(match.target, { needVideo: false }))
+    .catch(() => {});
+}
+
+async function findOnYouTubeNow(track) {
 
   const query = `${track.artists.slice(0, 2).join(' ')} ${track.title} audio`;
   let proxy = await proxyFor('youtube');
@@ -1289,6 +1378,21 @@ async function executeJob(job) {
     job.progress = 3;
     // From here on the work is done on the matching YouTube audio.
     target = (await findOnYouTube(spotifyTrack)).target;
+    // Usually already looked up in the background; this just waits for it.
+    await infoFor(target, { needVideo: false }).catch(() => {});
+  } else if (target.platform === 'youtube' && job.mode === 'mp3') {
+    // Audio does not need the slow full-HD lookup. The title from the instant
+    // preview is enough, and the download does its own single lookup.
+    const quick = await youtubeQuickMeta(target);
+    if (quick) {
+      job.title = quick.title;
+      job.uploader = quick.uploader;
+    } else {
+      info = await infoFor(target, { needVideo: false });
+      job.title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled clip';
+      const uploader = [info.uploader, info.channel, info.creator].find((value) => typeof value === 'string' && value.trim());
+      job.uploader = uploader ? uploader.trim() : null;
+    }
   } else {
     info = await infoFor(target);
     job.title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled clip';
@@ -1413,7 +1517,7 @@ function downloadArgs(job, target, dir, extra, infoFile = null) {
     '-o',
     path.join(dir, 'source.%(ext)s'),
     // With the saved info, yt-dlp skips looking the video up a second time.
-    ...(infoFile ? ['--load-info-json', infoFile] : [target.url]),
+    ...(infoFile ? ['--load-info-json', infoFile] : [...(target.platform === 'youtube' ? ['--match-filter', '!is_live'] : []), target.url]),
   ];
 }
 
