@@ -407,6 +407,14 @@ async function proxyFor(platform) {
 }
 
 function botCheckDetail() {
+  const warp = warpStatus();
+  // Cookies are not even sent while WARP is running, so do not blame them.
+  if (warp.available && !warp.ready) {
+    return `The free proxy that hides this server from YouTube's blocker is not running right now${warp.error ? ` (${warp.error})` : ''}. It retries by itself, so wait about a minute and try again.`;
+  }
+  if (warp.ready) {
+    return 'YouTube refused this connection. A fresh one is set up automatically, so wait a few seconds and press Try again.';
+  }
   if (!HAS_COOKIES) {
     return 'YouTube asks this server to prove it is not a robot, and no YouTube cookies are set. Add YTDLP_COOKIES_CONTENT in the server settings (see .env.example), then redeploy.';
   }

@@ -19,8 +19,11 @@ const PORT = Number(process.env.WARP_PROXY_PORT || 1080);
 const ENABLED = String(process.env.WARP_PROXY ?? '1') !== '0';
 
 const status = { available: false, ready: false, error: null };
+const RETRY_MS = Number(process.env.WARP_RETRY_MS || 30_000);
 let starting = null;
 let currentChild = null;
+let lastFailAt = 0;
+let retryTimer = null;
 
 function isExecutable(file) {
   try {
@@ -57,64 +60,152 @@ function waitForPort(port, deadline) {
   });
 }
 
-export function startWarpProxy() {
-  if (starting) return starting;
-  if (status.ready && currentChild) return Promise.resolve(true);
-  starting = (async () => {
-    if (!ENABLED || process.env.YTDLP_PROXY || !isExecutable(USQUE)) return false;
-    status.available = true;
+function hasValidConfig() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
+    return parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0;
+  } catch {
+    return false;
+  }
+}
 
-    const reg = spawnSync(USQUE, ['-c', CONFIG, 'register', '--accept-tos', '-n', 'sinxy'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 30_000,
-    });
-    if (reg.status !== 0 && !fs.existsSync(CONFIG)) {
-      const reason = String(reg.stderr || reg.stdout || reg.error?.message || 'unknown error').trim().slice(0, 200);
-      status.error = reason;
-      console.warn(`[sinxy] WARP setup failed: ${reason}`);
-      return false;
-    }
-
-    const child = spawn(USQUE, ['-c', CONFIG, 'socks', '-b', '127.0.0.1', '-p', String(PORT)], {
+// Registers a free WARP identity. Runs in the background (never blocks the
+// server) and is given plenty of time because the server's CPU is small.
+function registerIdentity() {
+  return new Promise((resolve) => {
+    let output = '';
+    const child = spawn(USQUE, ['-c', CONFIG, 'register', '--accept-tos', '-n', 'sinxy'], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    child.stdout.on('data', () => {});
-    child.stderr.on('data', (chunk) => {
-      const line = String(chunk).trim().slice(0, 200);
-      if (line) console.warn(`[sinxy] WARP: ${line}`);
-    });
-    currentChild = child;
-    child.on('error', (error) => console.warn(`[sinxy] WARP process error: ${error.message}`));
-    child.on('exit', (code) => {
-      if (currentChild !== child) return;
-      currentChild = null;
-      status.ready = false;
-      starting = null;
-      console.warn(`[sinxy] WARP proxy stopped (code ${code}).`);
-    });
-    child.unref();
-
-    const ready = await waitForPort(PORT, Date.now() + 20_000);
-    if (!ready) {
-      status.error = 'proxy port did not open';
-      console.warn('[sinxy] WARP proxy did not open its port.');
+    const collect = (chunk) => {
+      output = (output + String(chunk)).slice(-400);
+    };
+    child.stdout.on('data', collect);
+    child.stderr.on('data', collect);
+    const timer = setTimeout(() => {
+      output = `${output}\n(timed out after 90s)`;
       try {
         child.kill();
       } catch {
         // Already gone.
       }
-      starting = null;
-      return false;
-    }
-    status.ready = true;
-    status.error = null;
-    console.log(`[sinxy] WARP proxy ready on ${warpProxyUrl()}`);
-    return true;
-  })();
-  return starting;
+    }, 90_000);
+    child.on('error', (error) => {
+      output = error.message;
+    });
+    child.on('close', () => {
+      clearTimeout(timer);
+      if (hasValidConfig()) {
+        resolve({ ok: true });
+      } else {
+        resolve({ ok: false, reason: output.trim().slice(0, 200) || 'registration produced no config' });
+      }
+    });
+  });
 }
 
-// Drops the current tunnel and opens a new one (new exit address).
+function scheduleRetry() {
+  if (retryTimer) return;
+  retryTimer = setInterval(() => {
+    if (status.ready && currentChild) {
+      clearInterval(retryTimer);
+      retryTimer = null;
+      return;
+    }
+    void startWarpProxy();
+  }, Math.max(1_000, RETRY_MS));
+  retryTimer.unref?.();
+}
+
+async function bringUp() {
+  if (!ENABLED || process.env.YTDLP_PROXY || !isExecutable(USQUE)) return false;
+  status.available = true;
+
+  if (!hasValidConfig()) {
+    const registered = await registerIdentity();
+    if (!registered.ok) {
+      status.error = `setup failed: ${registered.reason}`;
+      console.warn(`[sinxy] WARP setup failed: ${registered.reason}`);
+      return false;
+    }
+  }
+
+  const child = spawn(USQUE, ['-c', CONFIG, 'socks', '-b', '127.0.0.1', '-p', String(PORT)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', () => {});
+  child.stderr.on('data', (chunk) => {
+    const line = String(chunk).trim().slice(0, 200);
+    if (line) console.warn(`[sinxy] WARP: ${line}`);
+  });
+  currentChild = child;
+  child.on('error', (error) => console.warn(`[sinxy] WARP process error: ${error.message}`));
+  child.on('exit', (code) => {
+    if (currentChild !== child) return;
+    currentChild = null;
+    status.ready = false;
+    starting = null;
+    console.warn(`[sinxy] WARP proxy stopped (code ${code}). Restarting.`);
+    scheduleRetry();
+    void startWarpProxy();
+  });
+  child.unref();
+
+  const ready = await waitForPort(PORT, Date.now() + 45_000);
+  if (!ready) {
+    status.error = 'proxy port did not open';
+    console.warn('[sinxy] WARP proxy did not open its port.');
+    if (currentChild === child) currentChild = null;
+    try {
+      child.kill();
+    } catch {
+      // Already gone.
+    }
+    // A broken identity can cause this, so make the next try register a new one.
+    try {
+      fs.rmSync(CONFIG, { force: true });
+    } catch {
+      // Nothing to remove.
+    }
+    return false;
+  }
+  status.ready = true;
+  status.error = null;
+  console.log(`[sinxy] WARP proxy ready on ${warpProxyUrl()}`);
+  return true;
+}
+
+export function startWarpProxy() {
+  if (starting) return starting;
+  if (status.ready && currentChild) return Promise.resolve(true);
+  // After a failure, wait before trying again so requests do not pile up.
+  if (lastFailAt && Date.now() - lastFailAt < RETRY_MS) return Promise.resolve(false);
+
+  const attempt = (async () => {
+    let ok = false;
+    try {
+      ok = await bringUp();
+    } catch (error) {
+      status.error = `unexpected error: ${error.message}`;
+      console.warn(`[sinxy] WARP start crashed: ${error.message}`);
+    }
+    if (!ok) {
+      lastFailAt = Date.now();
+      status.ready = false;
+      // Do not remember the failure forever: allow another try later.
+      if (starting === attempt) starting = null;
+      if (status.available) scheduleRetry();
+    } else {
+      lastFailAt = 0;
+    }
+    return ok;
+  })();
+  starting = attempt;
+  return attempt;
+}
+
+// Drops the current tunnel and opens a new one (new exit address). If a new
+// identity cannot be set up, the old one is put back so WARP is never left dead.
 export async function restartWarpProxy() {
   if (!ENABLED || process.env.YTDLP_PROXY || !status.available) return false;
   const old = currentChild;
@@ -129,10 +220,23 @@ export async function restartWarpProxy() {
     }
     await new Promise((resolve) => setTimeout(resolve, 600));
   }
+  let backup = null;
+  try {
+    backup = fs.readFileSync(CONFIG);
+  } catch {
+    // No saved identity yet.
+  }
   try {
     fs.rmSync(CONFIG, { force: true });
   } catch {
     // Nothing to remove.
   }
-  return startWarpProxy();
+  lastFailAt = 0;
+  let ok = await startWarpProxy();
+  if (!ok && backup) {
+    fs.writeFileSync(CONFIG, backup);
+    lastFailAt = 0;
+    ok = await startWarpProxy();
+  }
+  return ok;
 }
