@@ -6,7 +6,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { startWarpProxy, restartWarpProxy, warpProxyUrl, warpStatus } from './warp.js';
+import { startWarpProxy, restartWarpProxy, warpGeneration, warpProxyUrl, warpStatus } from './warp.js';
 import { SpotifyError, fetchSpotifyTrack, resolveShortLink } from './spotify.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -523,7 +523,8 @@ function parseYtDlpError(raw, platform = null) {
 async function fetchInfo(target, { needVideo = true } = {}) {
   let proxy = await proxyFor(target.platform);
 
-  for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
+  for (let proxyTry = 0; proxyTry < 3; proxyTry += 1) {
+    const gen = warpGeneration();
     const candidates = target.platform === 'youtube' ? ytArgOrder(clientFor(target.url)) : [null];
     let lastError = null;
     // YouTube often answers "fine" but only lists a 360p file on some clients.
@@ -605,9 +606,9 @@ async function fetchInfo(target, { needVideo = true } = {}) {
       return bestSoFar.info;
     }
 
-    if (proxyTry === 0 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
+    if (proxyTry < 2 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
       console.warn('[sinxy] WARP exit address was refused; switching to a new one.');
-      const fresh = await restartWarpProxy();
+      const fresh = await restartWarpProxy(gen);
       proxy = fresh ? warpProxyUrl() : null;
       continue;
     }
@@ -910,7 +911,8 @@ async function findOnYouTubeNow(track) {
   let proxy = await proxyFor('youtube');
   let entries = null;
 
-  for (let attempt = 0; attempt < 2 && !entries; attempt += 1) {
+  for (let attempt = 0; attempt < 3 && !entries; attempt += 1) {
+    const gen = warpGeneration();
     const args = baseArgs('youtube', null, proxy).filter((arg) => arg !== '--no-playlist');
     const result = await runTool(YTDLP, [...args, '--flat-playlist', '--skip-download', '--dump-single-json', `ytsearch8:${query}`], {
       timeoutMs: PROBE_TIMEOUT_MS,
@@ -922,8 +924,8 @@ async function findOnYouTubeNow(track) {
       const raw = result.stderr || result.stdout;
       const error = parseYtDlpError(raw, 'youtube');
       noteYtDlpError(null, raw);
-      if (attempt === 0 && error.code === 'bot_check' && proxy === warpProxyUrl()) {
-        const fresh = await restartWarpProxy();
+      if (attempt < 2 && error.code === 'bot_check' && proxy === warpProxyUrl()) {
+        const fresh = await restartWarpProxy(gen);
         proxy = fresh ? warpProxyUrl() : null;
         continue;
       }
@@ -1651,7 +1653,8 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
     job.progress = 4;
   }
 
-  for (let proxyTry = 0; proxyTry < 2; proxyTry += 1) {
+  for (let proxyTry = 0; proxyTry < 3; proxyTry += 1) {
+    const gen = warpGeneration();
     const candidates = target.platform === 'youtube' ? ytArgOrder(clientFor(target.url)) : [null];
     let lastError = null;
 
@@ -1683,9 +1686,9 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
       throw error;
     }
 
-    if (proxyTry === 0 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
+    if (proxyTry < 2 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
       console.warn('[sinxy] WARP exit address was refused during download; switching to a new one.');
-      const fresh = await restartWarpProxy();
+      const fresh = await restartWarpProxy(gen);
       proxy = fresh ? warpProxyUrl() : null;
       continue;
     }

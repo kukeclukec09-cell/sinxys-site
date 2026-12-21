@@ -206,8 +206,28 @@ export function startWarpProxy() {
 
 // Drops the current tunnel and opens a new one (new exit address). If a new
 // identity cannot be set up, the old one is put back so WARP is never left dead.
-export async function restartWarpProxy() {
-  if (!ENABLED || process.env.YTDLP_PROXY || !status.available) return false;
+let generation = 0;
+let restarting = null;
+
+// Goes up each time a new tunnel is opened. A request notes it before it tries,
+// so it can tell whether someone else already switched to a fresh address.
+export function warpGeneration() {
+  return generation;
+}
+
+export function restartWarpProxy(seenGeneration) {
+  if (!ENABLED || process.env.YTDLP_PROXY || !status.available) return Promise.resolve(false);
+  if (restarting) return restarting;
+  if (typeof seenGeneration === 'number' && seenGeneration < generation && status.ready && currentChild) {
+    return Promise.resolve(true);
+  }
+  restarting = doRestart().finally(() => {
+    restarting = null;
+  });
+  return restarting;
+}
+
+async function doRestart() {
   const old = currentChild;
   currentChild = null;
   status.ready = false;
@@ -238,5 +258,6 @@ export async function restartWarpProxy() {
     lastFailAt = 0;
     ok = await startWarpProxy();
   }
+  if (ok) generation += 1;
   return ok;
 }
