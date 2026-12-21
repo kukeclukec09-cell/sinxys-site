@@ -12,6 +12,14 @@ import { SpotifyError, fetchSpotifyTrack, resolveShortLink } from './spotify.js'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOWNLOAD_ROOT = path.join(os.tmpdir(), 'sinxy-downloads');
 const PROBE_TIMEOUT_MS = 90_000;
+// If no data arrives for this long, the download is restarted on a fresh
+// connection instead of waiting for the full timeout.
+const STALL_IDLE_MS = Math.max(10_000, Number(process.env.STALL_IDLE_SECONDS || 60) * 1000);
+const STALL_FIRST_FAST_MS = Math.max(10_000, Number(process.env.STALL_FIRST_FAST_SECONDS || 90) * 1000);
+const STALL_FIRST_NORMAL_MS = Math.max(10_000, Number(process.env.STALL_FIRST_NORMAL_SECONDS || 300) * 1000);
+// Also restart when data trickles in far too slowly (under ~50 KB/s for a minute).
+const CRAWL_WINDOW_MS = Math.max(5_000, Number(process.env.CRAWL_WINDOW_SECONDS || 60) * 1000);
+const CRAWL_MIN_BYTES = Math.floor((CRAWL_WINDOW_MS / 1000) * 50 * 1024);
 const DOWNLOAD_TIMEOUT_MS = Math.max(60_000, Number(process.env.DOWNLOAD_TIMEOUT_SECONDS || 1800) * 1000);
 const JOB_TTL_MS = Math.max(60_000, Number(process.env.JOB_TTL_MINUTES || 30) * 60_000);
 const MAX_ACTIVE = Math.max(1, Number(process.env.MAX_ACTIVE_JOBS || 2));
@@ -335,7 +343,7 @@ function toolError(error) {
   return error;
 }
 
-function runTool(command, args, { timeoutMs, onLine } = {}) {
+function runTool(command, args, { timeoutMs, onLine, watchdog } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -349,13 +357,24 @@ function runTool(command, args, { timeoutMs, onLine } = {}) {
     let stderr = '';
     let settled = false;
     let timedOut = false;
+    let stalled = false;
 
     const finish = (fn, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (watchTimer) clearInterval(watchTimer);
       fn(value);
     };
+
+    const watchTimer = watchdog
+      ? setInterval(() => {
+          if (!settled && watchdog()) {
+            stalled = true;
+            child.kill('SIGKILL');
+          }
+        }, 3000)
+      : null;
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -379,7 +398,7 @@ function runTool(command, args, { timeoutMs, onLine } = {}) {
     child.on('close', (code, signal) => {
       out.flush();
       err.flush();
-      finish(resolve, { code, signal, timedOut, stdout, stderr });
+      finish(resolve, { code, signal, timedOut, stalled, stdout, stderr });
     });
   });
 }
@@ -777,8 +796,9 @@ async function infoFor(target, { needVideo = true } = {}) {
   if (!wantFull && inflightInfo.has(`${target.url}|full`)) return inflightInfo.get(`${target.url}|full`);
 
   const promise = (async () => {
+    const gen = warpGeneration();
     const info = await fetchInfo(target, { needVideo: wantFull });
-    infoCache.set(target.url, { expires: Date.now() + INFO_TTL_MS, info, complete: wantFull });
+    infoCache.set(target.url, { expires: Date.now() + INFO_TTL_MS, info, complete: wantFull, gen });
     if (infoCache.size > 80) {
       for (const [cacheKey, value] of infoCache) {
         if (value.expires <= Date.now()) infoCache.delete(cacheKey);
@@ -1288,6 +1308,7 @@ export function publicJob(job) {
     status: job.status,
     progress: Math.round(Math.max(0, Math.min(100, job.progress || 0))),
     stage: job.stage,
+    transfer: job.transfer || null,
     platform: job.platform,
     mode: job.mode,
     quality: job.quality,
@@ -1588,7 +1609,7 @@ function downloadArgs(job, target, dir, extra, infoFile = null) {
     `download:${PROGRESS_PREFIX}%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s`,
     // YouTube slows down plain single-stream downloads. Asking for the file in
     // chunks and several fragments at once keeps it fast. TikTok is untouched.
-    ...(target.platform === 'youtube' ? ['--concurrent-fragments', '4', '--http-chunk-size', '10M'] : []),
+    ...(target.platform === 'youtube' ? ['--concurrent-fragments', '4', '--http-chunk-size', '10M', '--socket-timeout', '30', '--retries', '3', '--fragment-retries', '3'] : []),
     ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
     ...extra,
     '-o',
@@ -1604,6 +1625,9 @@ async function saveInfoFile(target, dir) {
   if (target.platform !== 'youtube') return null;
   const cached = infoCache.get(target.url);
   if (!cached || cached.expires <= Date.now()) return null;
+  // The stream links are tied to the address they were looked up from. If the
+  // proxy address changed since, they would be refused.
+  if (cached.gen !== undefined && cached.gen !== warpGeneration()) return null;
   try {
     const file = path.join(dir, 'info.json');
     await fsp.writeFile(file, JSON.stringify(cached.info));
@@ -1667,9 +1691,24 @@ function trackProgress(job, line, state, expectedFiles) {
 
   const previous = state.get(id);
   const nextFraction = fraction === null ? previous?.fraction ?? null : fraction;
-  state.set(id, { fraction: nextFraction, downloaded });
+  state.set(id, { fraction: nextFraction, downloaded, total });
   const sentBytes = [...state.values()].reduce((sum, item) => sum + (item.downloaded || 0), 0);
   job.bytes = Math.max(job.bytes || 0, sentBytes);
+
+  const knownTotal = [...state.values()].reduce((sum, item) => sum + (item.total || 0), 0);
+  const nowMs = Date.now();
+  const speed = (job._speed ||= { t: nowMs, bytes: sentBytes, rate: 0 });
+  if (sentBytes < speed.bytes) {
+    speed.bytes = sentBytes;
+    speed.t = nowMs;
+  } else if (nowMs - speed.t >= 2000) {
+    const instant = (sentBytes - speed.bytes) / ((nowMs - speed.t) / 1000);
+    speed.rate = speed.rate ? speed.rate * 0.5 + instant * 0.5 : instant;
+    speed.t = nowMs;
+    speed.bytes = sentBytes;
+  }
+  const mb = (bytes) => (bytes / 1048576).toFixed(bytes >= 10 * 1048576 ? 0 : 1);
+  job.transfer = `${mb(sentBytes)}${knownTotal ? ` of ${mb(knownTotal)}` : ''} MB · ${(speed.rate / 1048576).toFixed(2)} MB/s`;
 
   const values = [...state.values()];
   const done = values.filter((item) => item.fraction !== null && item.fraction >= 0.999).length;
@@ -1689,15 +1728,50 @@ function trackProgress(job, line, state, expectedFiles) {
   }
 }
 
-function progressReader(job, expectedFiles, state) {
+function progressReader(job, expectedFiles, state, onActivity = null) {
   return (line) => {
     if (line.startsWith(PROGRESS_PREFIX)) {
       trackProgress(job, line, state, expectedFiles);
+      if (onActivity) onActivity();
     } else if (/\[(ExtractAudio|Merger|VideoRemuxer|VideoConvertor|Fixup)/.test(line)) {
       job.status = 'processing';
       job.progress = Math.max(job.progress, 90);
       job.stage = /ExtractAudio/.test(line) ? 'Packing the MP3' : 'Joining video and sound';
     }
+  };
+}
+
+// Watches one yt-dlp download. It says "stalled" when no data arrives for too
+// long, or when it only trickles in. It stays quiet once the files are done and
+// ffmpeg is joining them, because that step prints no progress.
+function stallWatch(job, state, firstMs) {
+  const activity = { at: Date.now(), bytes: 0 };
+  let windowStart = { t: Date.now(), bytes: 0 };
+  const total = () => [...state.values()].reduce((sum, item) => sum + (item.downloaded || 0), 0);
+  return {
+    onActivity() {
+      const now = total();
+      if (now > activity.bytes) {
+        activity.bytes = now;
+        activity.at = Date.now();
+      }
+    },
+    watchdog() {
+      if (job.status === 'processing') return false;
+      const now = Date.now();
+      if (activity.bytes === 0) return now - activity.at > firstMs;
+      if (now - activity.at > STALL_IDLE_MS) return true;
+      if (now - windowStart.t >= CRAWL_WINDOW_MS) {
+        const grew = activity.bytes - windowStart.bytes;
+        windowStart = { t: now, bytes: activity.bytes };
+        // Only act on a crawl twice per job, so a genuinely slow link can still finish.
+        if (grew < CRAWL_MIN_BYTES && (job._crawlStrikes || 0) < 2) {
+          job._crawlStrikes = (job._crawlStrikes || 0) + 1;
+          return true;
+        }
+      }
+      return false;
+    },
   };
 }
 
@@ -1707,15 +1781,19 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
   // Fast path: reuse the info we already have. If it fails for any reason we
   // fall back to the normal path below, so the worst case is the old behavior.
   if (buildFast) {
+    if (job.status === 'processing') job.status = 'downloading';
+    const fastState = new Map();
+    const fastWatch = stallWatch(job, fastState, STALL_FIRST_FAST_MS);
     const result = await runTool(YTDLP, buildFast(null, proxy), {
       timeoutMs: DOWNLOAD_TIMEOUT_MS,
-      onLine: progressReader(job, expectedFiles, new Map()),
+      onLine: progressReader(job, expectedFiles, fastState, fastWatch.onActivity),
+      watchdog: fastWatch.watchdog,
     });
     if (result.timedOut) {
       throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
     }
     if (result.code === 0) return;
-    noteYtDlpNote('saved-info', `Fast download failed, retrying the normal way: ${String(result.stderr || result.stdout).trim().split('\n').pop()}`);
+    noteYtDlpNote('saved-info', result.stalled ? 'Fast download stalled, retrying the normal way.' : `Fast download failed, retrying the normal way: ${String(result.stderr || result.stdout).trim().split('\n').pop()}`);
     console.warn('[sinxy] Download with saved info failed; retrying with a fresh lookup.');
     job.progress = 4;
   }
@@ -1728,11 +1806,27 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
     for (let attempt = 0; attempt < candidates.length; attempt += 1) {
       const ytArg = candidates[attempt];
       if (attempt > 0 || proxyTry > 0) job.progress = 4;
+      if (job.status === 'processing') job.status = 'downloading';
       const state = new Map();
+      const watch = stallWatch(job, state, STALL_FIRST_NORMAL_MS);
       const result = await runTool(YTDLP, buildArgs(ytArg, proxy, proxyTry >= 1), {
         timeoutMs: DOWNLOAD_TIMEOUT_MS,
-        onLine: progressReader(job, expectedFiles, state),
+        onLine: progressReader(job, expectedFiles, state, watch.onActivity),
+        watchdog: watch.watchdog,
       });
+
+      if (result.stalled) {
+        // A stuck or crawling connection: switching client sets will not help, a new connection might.
+        console.warn('[sinxy] Download stopped receiving data; restarting on a fresh connection.');
+        noteYtDlpNote(ytArg, 'Download stalled (no data or far too slow).');
+        lastError = new UserError(
+          'The connection to YouTube stalled while downloading.',
+          'We tried a fresh connection. Press Try again.',
+          502,
+          'stalled',
+        );
+        break;
+      }
 
       if (result.timedOut) {
         throw new UserError('That download took too long and was stopped.', 'Try a shorter clip or choose 1080p.', 504, 'timeout');
@@ -1754,8 +1848,8 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
       throw error;
     }
 
-    if (proxyTry < 2 && target.platform === 'youtube' && proxy === warpProxyUrl() && lastError?.code === 'bot_check') {
-      console.warn('[sinxy] WARP exit address was refused during download; switching to a new one.');
+    if (proxyTry < 2 && target.platform === 'youtube' && proxy === warpProxyUrl() && (lastError?.code === 'bot_check' || lastError?.code === 'stalled')) {
+      console.warn('[sinxy] WARP connection was refused or stalled during download; switching to a new one.');
       const fresh = await restartWarpProxy(gen);
       proxy = fresh ? warpProxyUrl() : null;
       continue;

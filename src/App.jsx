@@ -261,7 +261,9 @@ function stageHint(job) {
   if (!job) return '';
   if (job.status === 'queued') return 'Finding a free spot in line.';
   if (job.status === 'reading') return 'Looking up the title, thumbnail, and formats.';
-  if (job.status === 'downloading') return 'Keep this tab open while the file comes in.';
+  if (job.status === 'downloading') {
+    return job.transfer ? `${job.transfer} · keep this tab open.` : 'Keep this tab open while the file comes in.';
+  }
   if (job.status === 'processing') return 'A little ffmpeg magic. Almost there.';
   return '';
 }
