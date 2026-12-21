@@ -385,16 +385,23 @@ function ytArgOrder(preferred) {
   return all;
 }
 
-function baseArgs(platform, ytArg = null, proxy = PROXY) {
+// When YouTube refuses the free proxy, a saved signed-in session is the next
+// thing to try. After it works once, new requests start with it for a while.
+let cookiesFirstUntil = 0;
+const canUseCookies = () => HAS_COOKIES && COOKIE_STATUS.valid && COOKIE_STATUS.signedIn;
+
+function baseArgs(platform, ytArg = null, proxy = PROXY, withCookies = false) {
   const args = ['--no-playlist', '--no-warnings', '--color', 'no_color'];
   if (platform === 'youtube') {
     args.push('--js-runtimes', `node:${process.execPath}`);
     if (ytArg) args.push('--extractor-args', ytArg);
   }
-  // Cookies are not needed (and can get the account flagged) when YouTube
-  // traffic leaves through the automatic WARP proxy.
+  // Cookies are normally skipped when YouTube traffic leaves through the free
+  // WARP proxy (they can get the account flagged). They are added only after
+  // YouTube refused the proxy on its own.
   const usingAutoWarp = platform === 'youtube' && Boolean(proxy) && !PROXY;
-  if (HAS_COOKIES && !usingAutoWarp) args.push('--cookies', COOKIES);
+  const wantCookies = !usingAutoWarp || ((withCookies || Date.now() < cookiesFirstUntil) && canUseCookies());
+  if (HAS_COOKIES && wantCookies) args.push('--cookies', COOKIES);
   if (proxy) args.push('--proxy', proxy);
   return args;
 }
@@ -408,12 +415,14 @@ async function proxyFor(platform) {
 
 function botCheckDetail() {
   const warp = warpStatus();
-  // Cookies are not even sent while WARP is running, so do not blame them.
   if (warp.available && !warp.ready) {
     return `The free proxy that hides this server from YouTube's blocker is not running right now${warp.error ? ` (${warp.error})` : ''}. It retries by itself, so wait about a minute and try again.`;
   }
   if (warp.ready) {
-    return 'YouTube refused this connection. A fresh one is set up automatically, so wait a few seconds and press Try again.';
+    if (canUseCookies()) {
+      return 'YouTube refused the free proxy and the saved YouTube login. The login has probably expired. Export fresh cookies while signed in, update YTDLP_COOKIES_CONTENT in the server settings, then redeploy.';
+    }
+    return 'YouTube is refusing the free proxy this server uses, and no working YouTube login is saved. Add fresh cookies from a signed-in YouTube session as YTDLP_COOKIES_CONTENT in the server settings, then redeploy.';
   }
   if (!HAS_COOKIES) {
     return 'YouTube asks this server to prove it is not a robot, and no YouTube cookies are set. Add YTDLP_COOKIES_CONTENT in the server settings (see .env.example), then redeploy.';
@@ -534,7 +543,7 @@ async function fetchInfo(target, { needVideo = true } = {}) {
     for (const ytArg of candidates) {
       let result;
       try {
-        result = await runTool(YTDLP, [...baseArgs(target.platform, ytArg, proxy), '--dump-single-json', '--skip-download', target.url], {
+        result = await runTool(YTDLP, [...baseArgs(target.platform, ytArg, proxy, proxyTry >= 1), '--dump-single-json', '--skip-download', target.url], {
           timeoutMs: PROBE_TIMEOUT_MS,
         });
       } catch (error) {
@@ -596,6 +605,7 @@ async function fetchInfo(target, { needVideo = true } = {}) {
         }
         ytClientByUrl.set(target.url, ytArg);
         if (side >= GOOD_ENOUGH_SIDE) preferredYtClient = ytArg;
+        if (proxyTry >= 1 && proxy === warpProxyUrl() && canUseCookies()) cookiesFirstUntil = Date.now() + 30 * 60_000;
       }
       return info;
     }
@@ -913,7 +923,7 @@ async function findOnYouTubeNow(track) {
 
   for (let attempt = 0; attempt < 3 && !entries; attempt += 1) {
     const gen = warpGeneration();
-    const args = baseArgs('youtube', null, proxy).filter((arg) => arg !== '--no-playlist');
+    const args = baseArgs('youtube', null, proxy, attempt >= 1).filter((arg) => arg !== '--no-playlist');
     const result = await runTool(YTDLP, [...args, '--flat-playlist', '--skip-download', '--dump-single-json', `ytsearch8:${query}`], {
       timeoutMs: PROBE_TIMEOUT_MS,
     });
@@ -1513,8 +1523,8 @@ async function probeShortSide(file) {
 }
 
 function downloadArgs(job, target, dir, extra, infoFile = null) {
-  return (ytArg, proxy) => [
-    ...baseArgs(target.platform, ytArg, proxy),
+  return (ytArg, proxy, withCookies = false) => [
+    ...baseArgs(target.platform, ytArg, proxy, withCookies),
     '--newline',
     '--progress',
     '--progress-template',
@@ -1662,7 +1672,7 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
       const ytArg = candidates[attempt];
       if (attempt > 0 || proxyTry > 0) job.progress = 4;
       const state = new Map();
-      const result = await runTool(YTDLP, buildArgs(ytArg, proxy), {
+      const result = await runTool(YTDLP, buildArgs(ytArg, proxy, proxyTry >= 1), {
         timeoutMs: DOWNLOAD_TIMEOUT_MS,
         onLine: progressReader(job, expectedFiles, state),
       });
@@ -1672,6 +1682,7 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
       }
       if (result.code === 0) {
         if (target.platform === 'youtube') ytClientByUrl.set(target.url, ytArg);
+        if (proxyTry >= 1 && target.platform === 'youtube' && proxy === warpProxyUrl() && canUseCookies()) cookiesFirstUntil = Date.now() + 30 * 60_000;
         return;
       }
 
