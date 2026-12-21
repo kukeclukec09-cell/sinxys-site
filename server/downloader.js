@@ -41,18 +41,70 @@ const FFPROBE =
 const COOKIE_STATUS = { configured: false, source: null, rows: 0, youtube: 0, signedIn: false, valid: false };
 const AUTH_COOKIE = /^(SID|HSID|SSID|APISID|SAPISID|LOGIN_INFO|__Secure-1PSID|__Secure-3PSID|__Secure-1PAPISID|__Secure-3PAPISID)$/;
 
-function readCookieStats(text) {
-  const lines = String(text || '')
+// Browser extensions mark login cookies as "#HttpOnly_<domain>". Those lines
+// start with "#" but are real cookies, so they must be counted.
+function cookieRows(text) {
+  return String(text || '')
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#'));
-  const rows = lines.map((line) => line.split('\t')).filter((parts) => parts.length >= 7);
+    .map((line) => (line.startsWith('#HttpOnly_') ? line.slice('#HttpOnly_'.length) : line))
+    .filter((line) => line && !line.startsWith('#'))
+    .map((line) => line.split('\t'))
+    .filter((parts) => parts.length >= 7);
+}
+
+export function readCookieStats(text) {
+  const rows = cookieRows(text);
   const ytRows = rows.filter((parts) => /(^|\.)(youtube\.com|google\.com)$/i.test(parts[0].trim()));
   return {
     rows: rows.length,
     youtube: ytRows.length,
     signedIn: ytRows.some((parts) => AUTH_COOKIE.test(parts[5].trim())),
   };
+}
+
+// Accepts what people actually paste: tabs turned into spaces, Windows line
+// endings, a missing header line, quotes around everything, or the JSON export.
+export function normalizeCookies(input) {
+  let text = String(input || '').replace(/^\uFEFF/, '').trim();
+  if (text.length > 1 && /^["'`]/.test(text) && text[0] === text[text.length - 1]) text = text.slice(1, -1).trim();
+  if (!text.includes('\n') && text.includes('\\n')) text = text.replace(/\\n/g, '\n');
+
+  if (/^[[{]/.test(text)) {
+    try {
+      const parsed = JSON.parse(text);
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.cookies) ? parsed.cookies : [];
+      text = list
+        .filter((cookie) => cookie && cookie.domain && cookie.name)
+        .map((cookie) => {
+          const domain = String(cookie.domain);
+          return [
+            `${cookie.httpOnly ? '#HttpOnly_' : ''}${domain}`,
+            domain.startsWith('.') ? 'TRUE' : 'FALSE',
+            cookie.path || '/',
+            cookie.secure ? 'TRUE' : 'FALSE',
+            Math.floor(Number(cookie.expirationDate || cookie.expires || 0)) || 0,
+            cookie.name,
+            cookie.value ?? '',
+          ].join('\t');
+        })
+        .join('\n');
+    } catch {
+      // Not JSON after all; fall through to the line handling.
+    }
+  }
+
+  const lines = text.split(/\r?\n/).map((raw) => {
+    const line = raw.replace(/\s+$/, '');
+    if (!line.trim()) return null;
+    if (line.startsWith('#') && !line.startsWith('#HttpOnly_')) return line;
+    if (line.split('\t').length >= 7) return line;
+    const tokens = line.trim().split(/\s+/);
+    if (tokens.length >= 7) return [...tokens.slice(0, 6), tokens.slice(6).join(' ')].join('\t');
+    return line;
+  });
+  const body = lines.filter((line) => line !== null).join('\n');
+  return /^#\s*(Netscape|HTTP Cookie File)/i.test(body) ? body : `# Netscape HTTP Cookie File\n${body}`;
 }
 
 function resolveCookies() {
@@ -72,8 +124,7 @@ function resolveCookies() {
   if (text) {
     COOKIE_STATUS.configured = true;
     COOKIE_STATUS.source = 'YTDLP_COOKIES_CONTENT';
-    if (!text.includes('\n') && text.includes('\\n')) text = text.replace(/\\n/g, '\n');
-    if (!/^#\s*Netscape/i.test(text) && /\t/.test(text)) text = `# Netscape HTTP Cookie File\n${text}`;
+    text = normalizeCookies(text);
     Object.assign(COOKIE_STATUS, readCookieStats(text));
     const file = path.join(os.tmpdir(), `sinxy-cookies-${process.pid}.txt`);
     try {
@@ -419,6 +470,12 @@ function botCheckDetail() {
     return `The free proxy that hides this server from YouTube's blocker is not running right now${warp.error ? ` (${warp.error})` : ''}. It retries by itself, so wait about a minute and try again.`;
   }
   if (warp.ready) {
+    if (COOKIE_STATUS.configured && !COOKIE_STATUS.valid) {
+      return 'YouTube is refusing the free proxy, and the saved cookies could not be read (no youtube.com cookies found). Export the cookies again as a Netscape cookies.txt from youtube.com, paste the whole file into YTDLP_COOKIES_CONTENT, then redeploy.';
+    }
+    if (COOKIE_STATUS.valid && !COOKIE_STATUS.signedIn) {
+      return 'YouTube is refusing the free proxy, and the saved cookies are not from a signed-in session (no login cookies in them). Sign in to YouTube in a private window first, then export the cookies and update YTDLP_COOKIES_CONTENT.';
+    }
     if (canUseCookies()) {
       return 'YouTube refused the free proxy and the saved YouTube login. The login has probably expired. Export fresh cookies while signed in, update YTDLP_COOKIES_CONTENT in the server settings, then redeploy.';
     }
