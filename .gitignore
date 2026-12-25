@@ -5,3 +5,5 @@ dist/
 cookies*.txt
 *.log
 .DS_Store
+worker/settings.env
+worker/.env

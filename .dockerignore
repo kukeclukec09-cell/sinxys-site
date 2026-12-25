@@ -8,3 +8,4 @@ cookies*.txt
 *.log
 .preview
 .DS_Store
+worker

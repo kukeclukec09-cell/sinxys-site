@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { mountAuth, requireLogin, getSession, authEnabled } from './auth.js';
+import { workerRouter, workerStatus } from './worker.js';
 import {
   UserError,
   toPublicError,
@@ -33,13 +34,16 @@ app.use((req, res, next) => {
 
 mountAuth(app);
 
+// The home worker proves itself with WORKER_TOKEN, not with a sign-in.
+app.use('/worker', workerRouter());
+
 // Public: just "is it up". The details are only for signed-in people.
 app.get('/api/health', (req, res) => {
   if (authEnabled() && !getSession(req)) {
     res.json({ ok: true });
     return;
   }
-  res.json({ ok: true, name: "sinxy's site", youtubeCookies: cookieStatus(), lastYtDlpErrors: recentToolErrors() });
+  res.json({ ok: true, name: "sinxy's site", youtubeCookies: cookieStatus(), homeWorker: workerStatus(), lastYtDlpErrors: recentToolErrors() });
 });
 
 // Everything else under /api needs a signed-in user once sign-in is set up.

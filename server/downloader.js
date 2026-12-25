@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startWarpProxy, restartWarpProxy, warpGeneration, warpProxyUrl, warpStatus } from './warp.js';
 import { SpotifyError, fetchSpotifyTrack, resolveShortLink } from './spotify.js';
+import { WorkerError, runWorkerTask, workerOnline } from './worker.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DOWNLOAD_ROOT = path.join(os.tmpdir(), 'sinxy-downloads');
@@ -886,7 +887,7 @@ async function infoFor(target, { needVideo = true } = {}) {
 // Starts a lookup in the background while the person is still choosing options.
 // Skipped when the server is busy so it never slows a running download.
 function prefetchInfo(target, options) {
-  if (activeJobs >= MAX_ACTIVE) return;
+  if (activeJobs >= MAX_ACTIVE || workerOnline()) return;
   infoFor(target, options).catch(() => {});
 }
 
@@ -1060,15 +1061,25 @@ function findOnYouTube(track) {
 function prefetchSpotify(track) {
   if (activeJobs >= MAX_ACTIVE) return;
   findOnYouTube(track)
-    .then((match) => infoFor(match.target, { needVideo: false }))
+    .then((match) => (workerOnline() ? null : infoFor(match.target, { needVideo: false })))
     .catch(() => {});
 }
 
 async function findOnYouTubeNow(track) {
 
   const query = `${track.artists.slice(0, 2).join(' ')} ${track.title} audio`;
-  let proxy = await proxyFor('youtube');
+  let proxy = null;
   let entries = null;
+
+  if (workerOnline()) {
+    try {
+      const result = await runWorkerTask('search', { query }, { claimMs: 20_000, idleMs: 60_000, totalMs: 90_000 });
+      if (Array.isArray(result.entries)) entries = result.entries;
+    } catch (error) {
+      console.warn(`[sinxy] Home worker search failed (${error.code || error.message}); trying the server.`);
+    }
+  }
+  if (!entries) proxy = await proxyFor('youtube');
 
   for (let attempt = 0; attempt < 3 && !entries; attempt += 1) {
     const gen = warpGeneration();
@@ -1549,14 +1560,17 @@ async function executeJob(job) {
     // From here on the work is done on the matching YouTube audio.
     target = (await findOnYouTube(spotifyTrack)).target;
     // Usually already looked up in the background; this just waits for it.
-    await infoFor(target, { needVideo: false }).catch(() => {});
-  } else if (target.platform === 'youtube' && job.mode === 'mp3') {
+    if (!workerOnline()) await infoFor(target, { needVideo: false }).catch(() => {});
+  } else if (target.platform === 'youtube' && (job.mode === 'mp3' || workerOnline())) {
     // Audio does not need the slow full-HD lookup. The title from the instant
     // preview is enough, and the download does its own single lookup.
     const quick = await youtubeQuickMeta(target);
     if (quick) {
       job.title = quick.title;
       job.uploader = quick.uploader;
+    } else if (workerOnline()) {
+      job.title = 'YouTube video';
+      job.uploader = null;
     } else {
       info = await infoFor(target, { needVideo: false });
       job.title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled clip';
@@ -1596,7 +1610,11 @@ async function executeJob(job) {
     return;
   }
 
-  const plan = selectVideoFormat(info, target.platform, job.quality);
+  // With no server lookup (home PC doing the work), plan by the requested quality.
+  const limitNow = job.quality === '1440' ? 1440 : 1080;
+  const plan = info
+    ? selectVideoFormat(info, target.platform, job.quality)
+    : { kind: 'merge', selector: 'bv*+ba/b', sort: `res:${limitNow},fps,vcodec:h264`, expectedFiles: 2, label: `${limitNow}p`, shortSide: limitNow };
   job.plan = plan;
   job.actualQuality = plan.label;
 
@@ -1709,7 +1727,65 @@ async function saveInfoFile(target, dir) {
   }
 }
 
+const YT_WATCH_URL = /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/;
+
+// Hands one YouTube download to the home PC. Returns true when the finished
+// file is in `dir`, or false when the PC is not available (use the server).
+async function viaHomeWorker(job, target, dir, kind) {
+  if (target.platform !== 'youtube' || !workerOnline() || !YT_WATCH_URL.test(target.url)) return false;
+  const audio = kind === 'audio';
+  job.stage = 'Your PC is pulling it';
+  job.progress = Math.max(job.progress, 5);
+  try {
+    await runWorkerTask(
+      'download',
+      { url: target.url, mode: audio ? 'mp3' : 'mp4', quality: job.quality === '1440' ? '1440' : '1080' },
+      {
+        dir,
+        outName: audio ? 'source.mp3' : 'source.mp4',
+        claimMs: 25_000,
+        idleMs: 150_000,
+        totalMs: DOWNLOAD_TIMEOUT_MS,
+        onProgress: (p) => {
+          const fraction = Math.min(1, Math.max(0, Number(p.fraction) || 0));
+          const mb = (bytes) => (bytes / 1048576).toFixed(bytes >= 10 * 1048576 ? 0 : 1);
+          if (p.phase === 'upload') {
+            job.status = 'downloading';
+            job.stage = 'Sending it to the site';
+            job.progress = Math.max(job.progress, 88 + Math.round(fraction * 6));
+            job.transfer = p.total ? `${mb(p.sent || 0)} of ${mb(p.total)} MB · sending` : 'sending';
+          } else if (p.phase === 'merge') {
+            job.status = 'processing';
+            job.stage = audio ? 'Packing the MP3' : 'Joining video and sound';
+            job.progress = Math.max(job.progress, 86);
+          } else {
+            job.status = 'downloading';
+            job.stage = audio ? 'Pulling the audio' : 'Pulling the video';
+            job.progress = Math.max(job.progress, 5 + Math.round(fraction * 80));
+            if (p.downloaded) {
+              job.bytes = Math.max(job.bytes || 0, p.downloaded);
+              job.transfer = `${mb(p.downloaded)}${p.total ? ` of ${mb(p.total)}` : ''} MB · ${((Number(p.speed) || 0) / 1048576).toFixed(2)} MB/s`;
+            }
+          }
+        },
+      },
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof WorkerError) {
+      if (error.code === 'worker_unavailable' || error.code === 'worker_lost') {
+        console.warn(`[sinxy] Home worker not available (${error.code}); using the server instead.`);
+        return false;
+      }
+      if (error.code === 'task_failed') throw parseYtDlpError(error.raw || '', 'youtube');
+      throw new UserError('Your PC took too long on that download.', 'Try again, or pick MP3 or 1080p.', 504, 'timeout');
+    }
+    throw error;
+  }
+}
+
 async function downloadAudioOnly(job, target, dir) {
+  if (await viaHomeWorker(job, target, dir, 'audio')) return;
   const audioExtra = [
     '-f',
     'bestaudio/best',
@@ -1728,6 +1804,7 @@ async function downloadAudioOnly(job, target, dir) {
 }
 
 async function downloadVideo(job, target, dir, plan) {
+  if (await viaHomeWorker(job, target, dir, 'video')) return;
   const videoExtra = [
     '--merge-output-format',
     'mp4',
