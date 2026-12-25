@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import { mountAuth, requireLogin, getSession, authEnabled } from './auth.js';
 import {
   UserError,
   toPublicError,
@@ -30,9 +31,19 @@ app.use((req, res, next) => {
   next();
 });
 
+mountAuth(app);
+
+// Public: just "is it up". The details are only for signed-in people.
 app.get('/api/health', (req, res) => {
+  if (authEnabled() && !getSession(req)) {
+    res.json({ ok: true });
+    return;
+  }
   res.json({ ok: true, name: "sinxy's site", youtubeCookies: cookieStatus(), lastYtDlpErrors: recentToolErrors() });
 });
+
+// Everything else under /api needs a signed-in user once sign-in is set up.
+app.use('/api', requireLogin);
 
 app.post('/api/inspect', async (req, res, next) => {
   try {

@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import Converter from './Converter.jsx';
+import Particles from './Particles.jsx';
+import { isMuted, onMuteChange, setMuted, sfx } from './sfx.js';
 
 const SAMPLES = {
   tiktok: {
@@ -40,6 +43,8 @@ const TICKER_ITEMS = [
   'TikTok · no watermark',
   'YouTube · Shorts too',
   'Spotify · songs as MP3',
+  'Instagram · reels and posts',
+  'Convert · .aep and .ffx versions',
 ];
 
 /* ------------------------------------------------------------------ */
@@ -155,6 +160,15 @@ function PlatformIcon({ platform }) {
       </svg>
     );
   }
+  if (platform === 'instagram') {
+    return (
+      <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false">
+        <rect x="3" y="3" width="18" height="18" rx="5.5" fill="none" stroke="currentColor" strokeWidth="2" />
+        <circle cx="12" cy="12" r="4.1" fill="none" stroke="currentColor" strokeWidth="2" />
+        <circle cx="17.2" cy="6.8" r="1.2" fill="currentColor" />
+      </svg>
+    );
+  }
   if (platform === 'spotify') {
     return (
       <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" focusable="false">
@@ -202,6 +216,7 @@ function qualityValue(label) {
 function detectPlatform(text) {
   if (/youtu\.?be/i.test(text)) return 'youtube';
   if (/tiktok/i.test(text)) return 'tiktok';
+  if (/instagram|instagr\.am/i.test(text)) return 'instagram';
   if (/spotify/i.test(text)) return 'spotify';
   return null;
 }
@@ -209,6 +224,7 @@ function detectPlatform(text) {
 function platformName(platform) {
   if (platform === 'youtube') return 'YouTube';
   if (platform === 'tiktok') return 'TikTok';
+  if (platform === 'instagram') return 'Instagram';
   if (platform === 'spotify') return 'Spotify';
   return 'Link';
 }
@@ -230,12 +246,12 @@ function normalizeError(error) {
 
 function validateLink(value) {
   if (!value) {
-    return { message: 'Paste a link first.', detail: 'Copy a YouTube or TikTok video link, or a Spotify song link, and drop it in the box above.' };
+    return { message: 'Paste a link first.', detail: 'Copy a YouTube, TikTok, or Instagram link, or a Spotify song link, and drop it in the box above.' };
   }
-  if (!/(youtube\.com|youtu\.be|tiktok\.com|spotify\.com|spotify\.link)/i.test(value)) {
+  if (!/(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|instagr\.am|spotify\.com|spotify\.link)/i.test(value)) {
     return {
-      message: 'That link is not from YouTube, TikTok, or Spotify.',
-      detail: 'Paste a full youtube.com, youtu.be, tiktok.com, or open.spotify.com link.',
+      message: 'That link is not from YouTube, TikTok, Instagram, or Spotify.',
+      detail: 'Paste a full youtube.com, youtu.be, tiktok.com, instagram.com, or open.spotify.com link.',
     };
   }
   return null;
@@ -243,6 +259,7 @@ function validateLink(value) {
 
 function qualityHelp(meta, quality, mode) {
   if (mode === 'mp3') return 'Quality is set by the MP3 encoder. Nothing to pick here.';
+  if (meta?.platform === 'instagram') return 'Instagram decides the quality. You get the best it offers.';
   const label = `${quality}p`;
   const best = meta?.bestQuality;
   if (!best) return 'We take the best clean format up to your pick.';
@@ -417,7 +434,9 @@ function Notice({ error }) {
 /* App                                                                 */
 /* ------------------------------------------------------------------ */
 
-export default function App() {
+export default function App({ user = null, signInEnabled = false, signInConfigured = true, onLogout = null }) {
+  const [view, setView] = useState('download');
+  const [muted, setMutedState] = useState(isMuted());
   const [url, setUrl] = useState('');
   const [meta, setMeta] = useState(null);
   const [inspectState, setInspectState] = useState('idle');
@@ -425,6 +444,24 @@ export default function App() {
   const [quality, setQuality] = useState('1080');
   const [job, setJob] = useState(null);
   const [error, setError] = useState(null);
+
+  useEffect(() => onMuteChange(setMutedState), []);
+  useEffect(() => {
+    if (job?.status === 'done') sfx('success');
+    if (job?.status === 'error') sfx('error');
+  }, [job?.status]);
+  useEffect(() => {
+    if (error) sfx('error');
+  }, [error]);
+  useEffect(() => {
+    if (job?.status === 'queued' || job?.status === 'reading') sfx('start');
+  }, [job?.id]);
+
+  function openView(next) {
+    if (next === view) return;
+    setView(next);
+    sfx('tab');
+  }
 
   const inputRef = useRef(null);
   const cursorRef = useRef(null);
@@ -667,6 +704,7 @@ export default function App() {
         <div className="atmosphere__blob atmosphere__blob--three" />
         <div className="atmosphere__vignette" />
       </div>
+      <Particles />
       <div className="cursor-glow" ref={cursorRef} aria-hidden="true" />
       <div className="grain" aria-hidden="true" />
 
@@ -678,22 +716,65 @@ export default function App() {
             <span className="brand__tag">v1</span>
           </a>
           <nav className="nav" aria-label="Main">
-            <a href="#downloader">Downloader</a>
+            <a href="#downloader" onClick={() => setView('download')} className={view === 'download' ? 'is-current' : ''}>
+              Downloader
+            </a>
+            <a href="#downloader" onClick={() => openView('convert')} className={view === 'convert' ? 'is-current' : ''}>
+              Convert <span className="nav__badge">new</span>
+            </a>
             <a href="#how">How it works</a>
           </nav>
-          <a className="topbar__cta" href="#downloader">
-            Grab a link <ArrowIcon size={15} />
-          </a>
+          <div className="topbar__right">
+            <button
+              type="button"
+              className="icon-btn"
+              data-sfx="none"
+              aria-pressed={muted}
+              aria-label={muted ? 'Turn sounds on' : 'Turn sounds off'}
+              title={muted ? 'Sounds are off' : 'Sounds are on'}
+              onClick={() => setMuted(!muted)}
+            >
+              {muted ? (
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M11 5 6 9H3v6h3l5 4V5Z" />
+                  <path d="m16 9 5 6m0-6-5 6" />
+                </svg>
+              ) : (
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M11 5 6 9H3v6h3l5 4V5Z" />
+                  <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" />
+                </svg>
+              )}
+            </button>
+            {user ? (
+              <div className="user-chip">
+                {user.avatar ? <img src={user.avatar} alt="" referrerPolicy="no-referrer" width="26" height="26" /> : <span className="user-chip__dot" aria-hidden="true" />}
+                <span className="user-chip__name" title={user.name}>{user.name}</span>
+                <button type="button" className="user-chip__out" onClick={onLogout}>
+                  Sign out
+                </button>
+              </div>
+            ) : null}
+            <a className="topbar__cta" href="#downloader" onClick={() => setView('download')}>
+              Grab a link <ArrowIcon size={15} />
+            </a>
+          </div>
         </div>
       </header>
 
       <main>
+        {!signInEnabled && !signInConfigured ? (
+          <div className="setup-banner" role="note">
+            Sign-in with Google or Discord is not set up yet, so anyone with the link can use this site. Add the Google/Discord
+            keys in the server settings to turn the sign-in screen on.
+          </div>
+        ) : null}
         <div className="shell">
           <section className="hero" aria-labelledby="hero-title">
             <div className="hero__copy">
               <p className="eyebrow">
                 <span className="eyebrow__dot" />
-                YouTube + TikTok + Spotify · one little tool
+                YouTube + TikTok + Instagram + Spotify · plus an AE converter
               </p>
               <h1 className="hero__title" id="hero-title">
                 <span className="hero__line">Save</span>
@@ -705,7 +786,7 @@ export default function App() {
                 </span>
               </h1>
               <p className="hero__lede">
-                Paste a YouTube, TikTok, or Spotify link, pick your format, and take it with you. TikTok clips arrive{' '}
+                Paste a YouTube, TikTok, Instagram, or Spotify link, pick your format, and take it with you. TikTok clips arrive{' '}
                 <span className="lede__hl">without the watermark</span>.
               </p>
               <div className="hero__meta">
@@ -754,7 +835,7 @@ export default function App() {
                     One link in.
                     <span>Your files out.</span>
                   </h2>
-                  <p>Works with public YouTube videos, TikTok posts, and Spotify songs. No app, no account.</p>
+                  <p>Works with public YouTube videos, TikTok posts, Instagram reels, and Spotify songs. Sign in once with Google or Discord. No app to install.</p>
                 </div>
                 <div className="side-note">
                   <StarMark className="side-note__star" />
@@ -763,6 +844,19 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="view-tabs" role="tablist" aria-label="Choose a tool">
+                <span className={`view-tabs__pill ${view === 'convert' ? 'is-right' : ''}`} aria-hidden="true" />
+                <button type="button" role="tab" aria-selected={view === 'download'} className={view === 'download' ? 'is-active' : ''} data-sfx="none" onClick={() => openView('download')}>
+                  <LinkIcon size={16} /> Download
+                </button>
+                <button type="button" role="tab" aria-selected={view === 'convert'} className={view === 'convert' ? 'is-active' : ''} data-sfx="none" onClick={() => openView('convert')}>
+                  <ClipIcon size={16} /> Convert <span className="view-tabs__badge">AE</span>
+                </button>
+              </div>
+
+              {view === 'convert' ? (
+                <Converter />
+              ) : (
               <div className="console">
                 <div className="console__inner">
                   <div className="console__bar" aria-hidden="true">
@@ -796,7 +890,7 @@ export default function App() {
                           autoComplete="off"
                           autoCapitalize="off"
                           spellCheck="false"
-                          placeholder="youtube.com/…, tiktok.com/… or open.spotify.com/track/…"
+                          placeholder="youtube.com/…, tiktok.com/…, instagram.com/reel/… or spotify.com/track/…"
                           value={url}
                           onChange={handleUrlChange}
                           disabled={isLocked}
@@ -810,7 +904,7 @@ export default function App() {
 
                       <div className="link-row">
                         <p id="link-help" className="micro">
-                          YouTube videos, Shorts, TikTok videos, and Spotify song links.
+                          YouTube videos, Shorts, TikTok videos, Instagram reels, and Spotify song links.
                         </p>
                         <button className="load-btn" type="submit" disabled={isLocked}>
                           {inspectState === 'loading' ? (
@@ -902,6 +996,7 @@ export default function App() {
                               {meta.bestQuality ? <span>Best available: {meta.bestQuality}</span> : null}
                               {meta.platform === 'tiktok' ? <span className="chip--clean">No watermark</span> : null}
                               {meta.platform === 'spotify' ? <span>MP3 only · audio matched from YouTube</span> : null}
+                              {meta.platform === 'instagram' ? <span>Best quality Instagram offers</span> : null}
                             </div>
                           </div>
                         </article>
@@ -945,7 +1040,7 @@ export default function App() {
                             </div>
                           </div>
 
-                          <div className={`option-group quality-block ${mode === 'mp3' ? 'is-off' : ''}`}>
+                          <div className={`option-group quality-block ${mode === 'mp3' || meta.platform === 'instagram' ? 'is-off' : ''}`}>
                             <div className="field-head">
                               <span className="field-label" id="quality-label">
                                 03 / Choose the quality
@@ -965,7 +1060,7 @@ export default function App() {
                                     className={`quality-card ${active ? 'is-active' : ''}`}
                                     aria-pressed={active}
                                     onClick={() => chooseQuality(item.id)}
-                                    disabled={isRunning || mode === 'mp3'}
+                                    disabled={isRunning || mode === 'mp3' || meta.platform === 'instagram'}
                                   >
                                     <span className="quality-card__num">
                                       {item.id}
@@ -1084,6 +1179,7 @@ export default function App() {
                   </div>
                 </div>
               </div>
+              )}
             </div>
           </section>
 
@@ -1103,7 +1199,7 @@ export default function App() {
                     <span className="steps__num">01</span>
                     <div>
                       <h3>Drop the link</h3>
-                      <p>Copy it from YouTube&apos;s Share button, TikTok&apos;s Share → Copy link, or Spotify&apos;s Share → Copy Song Link. Short TikTok links work too.</p>
+                      <p>Copy it from YouTube&apos;s Share button, TikTok&apos;s Share → Copy link, Instagram&apos;s Share → Copy link, or Spotify&apos;s Share → Copy Song Link. Short TikTok links work too.</p>
                     </div>
                   </li>
                   <li>

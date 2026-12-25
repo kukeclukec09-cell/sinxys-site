@@ -115,6 +115,29 @@ export function normalizeCookies(input) {
   return /^#\s*(Netscape|HTTP Cookie File)/i.test(body) ? body : `# Netscape HTTP Cookie File\n${body}`;
 }
 
+// Optional Instagram login. Instagram often refuses servers unless a signed-in
+// session is sent: INSTAGRAM_COOKIES_CONTENT (or _B64, or a file path in
+// INSTAGRAM_COOKIES), same format as the YouTube cookies.
+function resolveInstagramCookies() {
+  const direct = String(process.env.INSTAGRAM_COOKIES || '').trim();
+  if (direct && fs.existsSync(direct)) return direct;
+  let text = String(process.env.INSTAGRAM_COOKIES_CONTENT || '').trim();
+  const encoded = String(process.env.INSTAGRAM_COOKIES_B64 || '').trim();
+  if (!text && encoded) {
+    try {
+      text = Buffer.from(encoded, 'base64').toString('utf8').trim();
+    } catch {
+      text = '';
+    }
+  }
+  if (!text) return null;
+  const file = path.join(os.tmpdir(), 'sinxy-instagram-cookies.txt');
+  fs.writeFileSync(file, `${normalizeCookies(text)}\n`, { mode: 0o600 });
+  return file;
+}
+const IG_COOKIES = resolveInstagramCookies();
+const HAS_IG_COOKIES = Boolean(IG_COOKIES);
+
 function resolveCookies() {
   const raw = String(process.env.YTDLP_COOKIES_CONTENT || '').trim();
   const encoded = String(process.env.YTDLP_COOKIES_B64 || '').trim();
@@ -276,6 +299,26 @@ export function normalizeUrl(raw) {
     return { platform: 'tiktok', url: `https://${host}/${code}/`, id: code };
   }
 
+  const igHost = host.replace(/^(www\.|m\.)/, '');
+  if (igHost === 'instagram.com' || igHost === 'instagr.am') {
+    const share = pathname.match(/^\/share\/(?:(reel|p)\/)?([A-Za-z0-9_-]{5,40})\/?$/);
+    if (share) {
+      return { platform: 'instagram', url: `https://www.instagram.com/share/${share[1] ? `${share[1]}/` : ''}${share[2]}/`, id: share[2] };
+    }
+    const igPath = pathname.replace(/^\/[A-Za-z0-9._]+(?=\/(?:reel|reels|p|tv)\/)/, '');
+    const post = igPath.match(/^\/(reel|reels|p|tv)\/([A-Za-z0-9_-]{5,30})\/?$/);
+    if (post) {
+      const kind = post[1] === 'reels' ? 'reel' : post[1];
+      return { platform: 'instagram', url: `https://www.instagram.com/${kind}/${post[2]}/`, id: post[2] };
+    }
+    throw new UserError(
+      'Paste a single Instagram reel or post link.',
+      'Profile, story, and highlight links do not point to one post. Open the reel and use Share → Copy link.',
+      400,
+      'not_single',
+    );
+  }
+
   const bareHost = host.replace(/^(www\.|m\.)/, '');
   if (bareHost === 'tiktok.com') {
     const video = pathname.match(/^\/@([^/]+)\/video\/(\d{8,25})\/?$/);
@@ -295,7 +338,7 @@ export function normalizeUrl(raw) {
     throw new UserError('Paste a single TikTok video link.', 'Profile, hashtag, and search links do not point to one video. Use Share → Copy link on the video.', 400, 'not_single');
   }
 
-  throw new UserError('That link is not from YouTube, TikTok, or Spotify.', 'Paste a youtube.com, youtu.be, tiktok.com, or open.spotify.com link.', 400, 'unsupported');
+  throw new UserError('That link is not from YouTube, TikTok, Instagram, or Spotify.', 'Paste a youtube.com, youtu.be, tiktok.com, instagram.com, or open.spotify.com link.', 400, 'unsupported');
 }
 
 function youtubeTarget(id) {
@@ -406,13 +449,21 @@ function runTool(command, args, { timeoutMs, onLine, watchdog } = {}) {
 // YouTube client sets to try, in order. `null` lets yt-dlp pick its own
 // current defaults (which change between yt-dlp releases and fit cookies).
 // If one client set is refused by YouTube, the next one is tried.
+// One access method per attempt. YouTube now cuts off video files from the
+// "web" methods unless they carry a special proof-of-origin token (the file
+// stops after a few percent or answers 403), while the TV-style methods do not
+// need it. Mixing both in one attempt let the web links get picked, so each
+// attempt now uses a single method, TV-style ones first.
 const YT_CLIENT_SETS = [
+  'youtube:player_client=tv_samsung',
+  'youtube:player_client=tv',
+  'youtube:player_client=tv_downgraded',
+  'youtube:player_client=visionos',
+  'youtube:player_client=android_vr',
+  'youtube:player_client=web_embedded',
   null,
-  'youtube:player_client=tv_samsung,tv,web_embedded,web_safari',
-  'youtube:player_client=tv,web_safari,web',
-  'youtube:player_client=android_vr,tv_samsung,tv',
 ];
-const RETRYABLE_CODES = new Set(['bot_check', 'no_formats', 'extract_failed']);
+const RETRYABLE_CODES = new Set(['bot_check', 'no_formats', 'extract_failed', 'forbidden']);
 const ytClientByUrl = new Map();
 // The client set that last gave full HD for any video. New links start with it
 // instead of re-learning (and re-probing) from scratch every time.
@@ -472,13 +523,14 @@ function baseArgs(platform, ytArg = null, proxy = PROXY, withCookies = false) {
   const usingAutoWarp = platform === 'youtube' && Boolean(proxy) && !PROXY;
   const wantCookies = !usingAutoWarp || ((withCookies || Date.now() < cookiesFirstUntil) && canUseCookies());
   if (HAS_COOKIES && wantCookies) args.push('--cookies', COOKIES);
+  if (platform === 'instagram' && HAS_IG_COOKIES) args.push('--cookies', IG_COOKIES);
   if (proxy) args.push('--proxy', proxy);
   return args;
 }
 
 async function proxyFor(platform) {
   if (PROXY) return PROXY;
-  if (platform !== 'youtube') return null;
+  if (platform !== 'youtube' && platform !== 'instagram') return null;
   const ready = await startWarpProxy();
   return ready ? warpProxyUrl() : null;
 }
@@ -525,6 +577,26 @@ function parseYtDlpError(raw, platform = null) {
       .map((line) => line.trim())
       .find((line) => /^error:/i.test(line)) || text.trim().split('\n').pop() || '';
   const detail = firstLine.replace(/^error:\s*/i, '').replace(/\s+/g, ' ').slice(0, 240) || null;
+
+  if (/http error 403|403: forbidden/.test(lower) && platform !== 'tiktok') {
+    return new UserError(
+      'YouTube refused to send the video file.',
+      'It cut the download off. Press Try again, or pick MP3 or 1080p.',
+      502,
+      'forbidden',
+    );
+  }
+
+  if (platform === 'instagram' && /login|log in|log-in|cookies|empty media response|rate-limit|registered users|private|restricted|not available|checkpoint|challenge/.test(lower)) {
+    return new UserError(
+      'Instagram would not let this server see that post.',
+      HAS_IG_COOKIES
+        ? 'The saved Instagram login may have expired, or the post is private. Export fresh cookies and update INSTAGRAM_COOKIES_CONTENT.'
+        : 'Instagram usually hides posts from servers unless a login is sent. Public reels sometimes work, but if this keeps happening, add a signed-in Instagram session as INSTAGRAM_COOKIES_CONTENT in the server settings.',
+      502,
+      'instagram_login',
+    );
+  }
 
   if (/age.restrict|confirm your age|inappropriate for some users|age-gated/.test(lower)) {
     return new UserError(
@@ -1528,7 +1600,7 @@ async function executeJob(job) {
   job.plan = plan;
   job.actualQuality = plan.label;
 
-  job.qualityNote = qualityNoteFor(job.quality, plan.label, plan.shortSide);
+  job.qualityNote = target.platform === 'instagram' ? null : qualityNoteFor(job.quality, plan.label, plan.shortSide);
 
   job.status = 'downloading';
   job.stage = 'Pulling the video';
@@ -1609,7 +1681,7 @@ function downloadArgs(job, target, dir, extra, infoFile = null) {
     `download:${PROGRESS_PREFIX}%(info.format_id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s`,
     // YouTube slows down plain single-stream downloads. Asking for the file in
     // chunks and several fragments at once keeps it fast. TikTok is untouched.
-    ...(target.platform === 'youtube' ? ['--concurrent-fragments', '4', '--http-chunk-size', '10M', '--socket-timeout', '30', '--retries', '3', '--fragment-retries', '3'] : []),
+    ...(target.platform === 'youtube' ? ['--concurrent-fragments', '4', '--socket-timeout', '30', '--retries', '3', '--fragment-retries', '3'] : []),
     ...(FFMPEG_LOCATION ? ['--ffmpeg-location', FFMPEG_LOCATION] : []),
     ...extra,
     '-o',
@@ -1848,7 +1920,7 @@ async function runDownload(job, target, buildArgs, expectedFiles, initialProxy =
       throw error;
     }
 
-    if (proxyTry < 2 && target.platform === 'youtube' && proxy === warpProxyUrl() && (lastError?.code === 'bot_check' || lastError?.code === 'stalled')) {
+    if (proxyTry < 2 && target.platform === 'youtube' && proxy === warpProxyUrl() && (lastError?.code === 'bot_check' || lastError?.code === 'stalled' || lastError?.code === 'forbidden')) {
       console.warn('[sinxy] WARP connection was refused or stalled during download; switching to a new one.');
       const fresh = await restartWarpProxy(gen);
       proxy = fresh ? warpProxyUrl() : null;
