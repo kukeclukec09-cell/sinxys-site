@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Converter from './Converter.jsx';
+import Shop from './Shop.jsx';
 import Particles from './Particles.jsx';
 import { isMuted, onMuteChange, setMuted, sfx } from './sfx.js';
 
@@ -722,6 +723,9 @@ export default function App({ user = null, signInEnabled = false, signInConfigur
             <a href="#downloader" onClick={() => openView('convert')} className={view === 'convert' ? 'is-current' : ''}>
               Convert <span className="nav__badge">new</span>
             </a>
+            <a href="#downloader" onClick={() => openView('shop')} className={view === 'shop' ? 'is-current' : ''}>
+              Shop
+            </a>
             <a href="#how">How it works</a>
           </nav>
           <div className="topbar__right">
@@ -845,16 +849,21 @@ export default function App({ user = null, signInEnabled = false, signInConfigur
               </div>
 
               <div className="view-tabs" role="tablist" aria-label="Choose a tool">
-                <span className={`view-tabs__pill ${view === 'convert' ? 'is-right' : ''}`} aria-hidden="true" />
+                <span className="view-tabs__pill" style={{ '--i': ['download', 'convert', 'shop'].indexOf(view) }} aria-hidden="true" />
                 <button type="button" role="tab" aria-selected={view === 'download'} className={view === 'download' ? 'is-active' : ''} data-sfx="none" onClick={() => openView('download')}>
                   <LinkIcon size={16} /> Download
                 </button>
                 <button type="button" role="tab" aria-selected={view === 'convert'} className={view === 'convert' ? 'is-active' : ''} data-sfx="none" onClick={() => openView('convert')}>
                   <ClipIcon size={16} /> Convert <span className="view-tabs__badge">AE</span>
                 </button>
+                <button type="button" role="tab" aria-selected={view === 'shop'} className={view === 'shop' ? 'is-active' : ''} data-sfx="none" onClick={() => openView('shop')}>
+                  <ArrowIcon size={16} /> Shop
+                </button>
               </div>
 
-              {view === 'convert' ? (
+              {view === 'shop' ? (
+                <Shop />
+              ) : view === 'convert' ? (
                 <Converter />
               ) : (
               <div className="console">
